@@ -293,6 +293,7 @@ func (device *Device) RoutineReadFromTUN() {
 			pkt := bufs[i][offset : offset+sizes[i]]
 
 			elem.packet = pkt
+			scionTr := device.scionTranslator()
 
 			// lookup peer
 			var peer *Peer
@@ -441,7 +442,7 @@ func (device *Device) RoutineReadFromTUN() {
 
 				dstIP := net.IP(dst)
 				peer = device.allowedips.Lookup(dst)
-				if device.translator != nil && header_parsing.IsSCIONMapped(dstIP) {
+				if scionTr != nil && header_parsing.IsSCIONMapped(dstIP) {
 					if ptb := checkAndGeneratePTB(pkt); ptb != nil {
 						device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] IPv6 MTU exceeded, dropping packet and sending PTB len=%d", len(pkt))
 						ptbBuf := make([]byte, offset+len(ptb))
@@ -467,7 +468,7 @@ func (device *Device) RoutineReadFromTUN() {
 					if device.flowManager != nil {
 						if md, err := flow.ParsePacketMetadata(pkt); err == nil {
 							var scionSrcIA, scionDstIA addr.IA
-							mapped, mapErr := device.translator.MappedDestinationFor(dstIP)
+							mapped, mapErr := scionTr.MappedDestinationFor(dstIP)
 							if mapErr == nil {
 								md.SrcIA = mapped.SrcIA.String()
 								md.DstIA = mapped.DstIA.String()
@@ -497,7 +498,7 @@ func (device *Device) RoutineReadFromTUN() {
 							if mapErr == nil && (md.Protocol == flow.ProtocolTCP || md.Protocol == flow.ProtocolUDP) {
 								// Resolve actual src host (translator reachable)
 								var srcHostIP net.IP
-								if ip4, err := device.translator.WGSrcIPv4(); err == nil {
+								if ip4, err := scionTr.WGSrcIPv4(); err == nil {
 									srcHostIP = ip4
 								} else {
 									srcHostIP = net.IP(pkt[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len])
@@ -529,22 +530,23 @@ func (device *Device) RoutineReadFromTUN() {
 					// data flows, DefaultSCIONEndhostPort for SCMP/ICMPv6).
 					hostPort := int(header_parsing.DefaultSCIONEndhostPort)
 					start := time.Now()
-					newpkt, err := device.translator.ReadOutboundPacketWithOverride(pkt, dstIP, srcIP, hostPort, true, overrideFP)
+					newpkt, err := scionTr.ReadOutboundPacketWithOverride(pkt, dstIP, srcIP, hostPort, true, overrideFP)
 					translateDur := time.Since(start)
 					if err != nil {
 						if errors.Is(err, pathpool.ErrPathPending) {
-							mapped, iaErr := device.translator.MappedDestinationFor(dstIP)
+							mapped, iaErr := scionTr.MappedDestinationFor(dstIP)
 							if iaErr != nil {
 								device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=ia-extract err=%v", packetID, iaErr)
 								continue
 							}
 
-							if device.pendingSCION == nil {
+							pending := device.scionPending()
+							if pending == nil {
 								device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=pending-nil src=%s dst=%s", packetID, mapped.SrcIA, mapped.DstIA)
 								continue
 							}
 
-							device.pendingSCION.Enqueue(mapped.SrcIA, mapped.DstIA, pkt, true, hostPort, packetID)
+							pending.Enqueue(mapped.SrcIA, mapped.DstIA, pkt, true, hostPort, packetID)
 							device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=queued-pending src=%s dst=%s bytes=%d", packetID, mapped.SrcIA, mapped.DstIA, len(pkt))
 							continue
 						}

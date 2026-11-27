@@ -24,12 +24,13 @@ arrived during a cache miss.
 func (device *Device) OnPathReady(src, dst addr.IA) {
 	flushStart := time.Now()
 
-	if device.pendingSCION == nil {
+	pending := device.scionPending()
+	if pending == nil {
 		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] event=flushing reason=nil-queue src=%s dst=%s", src, dst)
 		return
 	}
 
-	packets := device.pendingSCION.Pop(src, dst)
+	packets := pending.Pop(src, dst)
 	if len(packets) == 0 {
 		device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] event=flushing reason=no-packets src=%s dst=%s", src, dst)
 		return
@@ -49,7 +50,8 @@ func (device *Device) OnPathReady(src, dst addr.IA) {
 func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 	device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=flushing age=%s", p.packetID, time.Since(p.created))
 
-	if device.translator == nil {
+	tr := device.scionTranslator()
+	if tr == nil {
 		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=translator-nil", p.packetID)
 		return
 	}
@@ -77,7 +79,7 @@ func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 		device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=peer-selected-original-dst lookupDst=%s", p.packetID, dstIP.String())
 
 		start := time.Now()
-		newpkt, err := device.translator.ReadOutboundPacket(p.packet, dstIP, srcIP, p.hostPort, true)
+		newpkt, err := tr.ReadOutboundPacket(p.packet, dstIP, srcIP, p.hostPort, true)
 		translateDur := time.Since(start)
 		if err != nil {
 			device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed duration=%v err=%v", p.packetID, translateDur, err)

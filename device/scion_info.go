@@ -3,6 +3,8 @@ package device
 import (
 	"encoding/json"
 	"fmt"
+
+	"golang.zx2c4.com/wireguard/translator/header_parsing"
 )
 
 type SCIONInfo struct {
@@ -14,29 +16,33 @@ type SCIONInfo struct {
 }
 
 func (device *Device) SCIONInfoJSON() (string, error) {
-	if device == nil || device.translator == nil {
+	var tr *header_parsing.Translator
+	if device != nil {
+		tr = device.scionTranslator()
+	}
+	if tr == nil {
 		return "{}", nil
 	}
 
 	info := SCIONInfo{
-		LocalIA: device.translator.LocalIA().String(),
+		LocalIA: tr.LocalIA().String(),
 	}
 
-	ipv4, err := device.translator.WGSrcIPv4()
+	ipv4, err := tr.WGSrcIPv4()
 	if err == nil && ipv4 != nil {
 		info.LocalIPv4 = ipv4.String()
 	}
 
-	ipv6, err := device.translator.WGSrcIPv6()
+	ipv6, err := tr.WGSrcIPv6()
 	if err == nil && ipv6 != nil {
 		info.LocalIPv6 = ipv6.String()
 	}
 
-	if br := device.translator.BRAddr(); br != nil {
+	if br := tr.BRAddr(); br != nil {
 		info.BRAddr = br.String()
 	}
 
-	if dp := device.translator.DispatchedPorts(); dp.Valid {
+	if dp := tr.DispatchedPorts(); dp.Valid {
 		info.PortRange = fmt.Sprintf("%d-%d", dp.Start, dp.End)
 	}
 
