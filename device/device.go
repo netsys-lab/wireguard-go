@@ -417,19 +417,19 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 
 	brAddr, err := loadBRAddrFromTopology(scionConfig.ConfigDir)
 	if err != nil {
-		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: could not load BR address from topology: %w", err)
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: could not load BR address from topology: %v", err)
 		return fmt.Errorf("SCION init failed: could not load BR address from topology: %w", err)
 	}
 
 	dispatchedPorts, err := loadDispatchedPortsFromTopology(scionConfig.ConfigDir)
 	if err != nil {
-		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: could not load dispatched_ports from topology: %w", err)
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: could not load dispatched_ports from topology: %v", err)
 		return fmt.Errorf("SCION init failed: could not load dispatched_ports from topology: %w", err)
 	}
 
 	retriever, err := daemon.NewSciondRetriever(scionConfig.ConfigDir, device.scionLog)
 	if err != nil {
-		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: %w", err)
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: %v", err)
 		return fmt.Errorf("SCION init failed: %w", err)
 	}
 
@@ -864,10 +864,10 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		}
 		if !found {
 			for _, p := range paths {
-			if p.Fingerprint == ofp {
-				selectedPaths = append([]pathcache.CachedPath{p}, selectedPaths...)
-				break
-			}
+				if p.Fingerprint == ofp {
+					selectedPaths = append([]pathcache.CachedPath{p}, selectedPaths...)
+					break
+				}
 			}
 		}
 	}

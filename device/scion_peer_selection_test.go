@@ -165,9 +165,8 @@ func TestPeerSelection_SameAS_EmptyPath(t *testing.T) {
 	}
 }
 
-func testDevice(allowed AllowedIPs) *Device {
+func testDevice() *Device {
 	return &Device{
-		allowedips: allowed,
 		log: &Logger{
 			Verbosef: func(format string, args ...any) {},
 			Errorf:   func(format string, args ...any) {},
@@ -180,11 +179,9 @@ func testDevice(allowed AllowedIPs) *Device {
 }
 
 func TestLookupPeerForPacket_SCIONv6(t *testing.T) {
-	var allowed AllowedIPs
 	scionPeer := makePeer(t)
-	insertPrefix(t, &allowed, "fc00::/8", scionPeer)
-
-	device := testDevice(allowed)
+	device := testDevice()
+	insertPrefix(t, &device.allowedips, "fc00::/8", scionPeer)
 
 	pkt := make([]byte, 40)
 	pkt[0] = 0x60
@@ -203,11 +200,9 @@ func TestLookupPeerForPacket_SCIONv6(t *testing.T) {
 }
 
 func TestLookupPeerForPacket_IPv4(t *testing.T) {
-	var allowed AllowedIPs
 	v4Peer := makePeer(t)
-	insertPrefix(t, &allowed, "10.44.25.0/24", v4Peer)
-
-	device := testDevice(allowed)
+	device := testDevice()
+	insertPrefix(t, &device.allowedips, "10.44.25.0/24", v4Peer)
 
 	pkt := make([]byte, 20)
 	pkt[0] = 0x45
@@ -224,11 +219,9 @@ func TestLookupPeerForPacket_IPv4(t *testing.T) {
 }
 
 func TestLookupPeerForPacket_IPv6NonSCION(t *testing.T) {
-	var allowed AllowedIPs
 	v6Peer := makePeer(t)
-	insertPrefix(t, &allowed, "fd00::/8", v6Peer)
-
-	device := testDevice(allowed)
+	device := testDevice()
+	insertPrefix(t, &device.allowedips, "fd00::/8", v6Peer)
 
 	pkt := make([]byte, 40)
 	pkt[0] = 0x60
@@ -247,7 +240,7 @@ func TestLookupPeerForPacket_IPv6NonSCION(t *testing.T) {
 }
 
 func TestLookupPeerForPacket_ShortPacket(t *testing.T) {
-	device := testDevice(AllowedIPs{})
+	device := testDevice()
 
 	peer := device.lookupPeerForPacket(nil)
 	if peer != nil {
