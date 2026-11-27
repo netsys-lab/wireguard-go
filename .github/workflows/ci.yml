@@ -2,9 +2,9 @@ name: CI Pipeline
 
 on:
   push:
-    branches: [ "feature/integration-tests-and-ci" ]
+    branches: [ "develop", "feature/manual-path-override" ]
   pull_request:
-    branches: [ "main", "integration" ]
+    branches: [ "develop", "feature/manual-path-override" ]
 
 jobs:
   unit-tests:
@@ -20,8 +20,14 @@ jobs:
         go-version: '1.24.x'
         cache: true
 
+    - name: Format
+      run: test -z "$(gofmt -l $(git ls-files '*.go'))"
+
+    - name: Vet
+      run: go vet ./...
+
     - name: Run Unit Tests
-      run: go test -v ./...
+      run: go test -race -v ./...
 
     - name: Build wireguard-go
       run: go build -v -o wireguard-go .
@@ -40,6 +46,12 @@ jobs:
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v4
+
+    - name: Determine SCION ref
+      id: scionref
+      run: |
+        ref=$(awk '$1=="github.com/scionproto/scion" {print $2; exit}' go.mod | sed 's/.*-//')
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
     - name: Download wireguard-go Binary
       uses: actions/download-artifact@v4
@@ -60,12 +72,13 @@ jobs:
       uses: actions/cache@v4
       with:
         path: /home/runner/scion
-        key: ${{ runner.os }}-scion-v1
+        key: ${{ runner.os }}-scion-${{ steps.scionref.outputs.ref }}
 
     - name: Setup SCION Source
       if: steps.cache-scion.outputs.cache-hit != 'true'
       run: |
         git clone https://github.com/scionproto/scion.git /home/runner/scion
+        git -C /home/runner/scion checkout ${{ steps.scionref.outputs.ref }}
         cd /home/runner/scion
         go build -o bin/ ./router/... ./control/... ./dispatcher/... ./daemon/... ./scion/... ./scion-pki/...
         python3 -m pip install --break-system-packages -r tools/env/pip3/requirements.txt
@@ -74,6 +87,8 @@ jobs:
         ln -sf $(which supervisord) bin/supervisord
         ln -sf $(which supervisorctl) bin/supervisorctl
 
+    # The scitra-tun and scion++-tools packages come from a privately operated
+    # apt repository; the installed version is not pinned.
     - name: Install Scitra-TUN
       run: |
         sudo curl -fsSL https://lcschulz.de/scion/gpg/scion-lcschulz -o /usr/share/keyrings/scion-lcschulz.gpg
