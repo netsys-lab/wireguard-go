@@ -2,7 +2,6 @@ package pathpolicy
 
 import (
 	"fmt"
-	"log"
 	"os"
 
 	pathpool "golang.zx2c4.com/wireguard/translator/pathpool"
@@ -52,7 +51,7 @@ func LoadEngineFromPaths(paths ...string) (*Engine, error) {
 			return nil, fmt.Errorf("load policy from %s: %w", p, err)
 		}
 
-		log.Printf("[PATHPOLICY] loaded policy from %s (%d matchers, %d policies)",
+		logf("[PATHPOLICY] loaded policy from %s (%d matchers, %d policies)",
 			p, len(engine.file.Matchers), len(engine.file.Policies))
 		return engine, nil
 	}
@@ -85,7 +84,7 @@ func (e *Engine) SelectPaths(info PacketInfo, paths []pathpool.CachedPath) []pat
 	// Step 1: Match packet to policy.
 	policyName := MatchPacket(e.file.Matchers, info)
 
-	log.Printf("[PATHPOLICY] packet matched policy=%q (src=%s dst=%s proto=%s dscp=%d)",
+	logf("[PATHPOLICY] packet matched policy=%q (src=%s dst=%s proto=%s dscp=%d)",
 		policyName, info.SrcIA, info.DstIA, info.Protocol, info.DSCP)
 
 	// Step 2-4: Apply policy with failover chain.
@@ -100,21 +99,21 @@ func (e *Engine) applyPolicyChain(policyName string, paths []pathpool.CachedPath
 
 	for {
 		if visited[currentPolicy] {
-			log.Printf("[PATHPOLICY] failover loop detected at policy=%q, returning all paths", currentPolicy)
+			logf("[PATHPOLICY] failover loop detected at policy=%q, returning all paths", currentPolicy)
 			return paths
 		}
 		visited[currentPolicy] = true
 
 		rp, ok := e.resolved[currentPolicy]
 		if !ok {
-			log.Printf("[PATHPOLICY] policy %q not found, returning all paths", currentPolicy)
+			logf("[PATHPOLICY] policy %q not found, returning all paths", currentPolicy)
 			return paths
 		}
 
 		// Apply filters.
 		filtered := FilterPaths(rp, paths)
 
-		log.Printf("[PATHPOLICY] policy=%q filtered: %d -> %d paths",
+		logf("[PATHPOLICY] policy=%q filtered: %d -> %d paths",
 			currentPolicy, len(paths), len(filtered))
 
 		if len(filtered) > 0 {
@@ -125,11 +124,11 @@ func (e *Engine) applyPolicyChain(policyName string, paths []pathpool.CachedPath
 
 		// No paths survived. Try failover.
 		if rp.Failover == "" {
-			log.Printf("[PATHPOLICY] policy=%q yielded 0 paths, no failover", currentPolicy)
+			logf("[PATHPOLICY] policy=%q yielded 0 paths, no failover", currentPolicy)
 			return filtered // empty
 		}
 
-		log.Printf("[PATHPOLICY] policy=%q yielded 0 paths, failover to %q",
+		logf("[PATHPOLICY] policy=%q yielded 0 paths, failover to %q",
 			currentPolicy, rp.Failover)
 		currentPolicy = rp.Failover
 	}

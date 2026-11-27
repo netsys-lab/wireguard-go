@@ -496,6 +496,9 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	// policyPaths = append(policyPaths, filepath.Join(scionConfig.ConfigDir, "policy.json"))
 	device.scionLog.Infof(scionlog.ComponentInit, "SCION path policy load paths: %v", policyPaths)
 
+	pathpolicy.SetDebugLogger(func(f string, a ...any) {
+		device.scionLog.Debugf(scionlog.ComponentPathEngine, f, a...)
+	})
 	policyEngine, err := pathpolicy.LoadEngineFromPaths(policyPaths...)
 	if err != nil {
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION path policy load failed: %v", err)

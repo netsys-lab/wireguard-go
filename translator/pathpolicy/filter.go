@@ -1,7 +1,6 @@
 package pathpolicy
 
 import (
-	"log"
 	"strings"
 	"time"
 
@@ -66,7 +65,7 @@ func parseACL(rules []string) []aclRule {
 			allow = false
 			predStr = strings.TrimSpace(rule[1:])
 		} else {
-			log.Printf("[PATHPOLICY] invalid ACL rule (no +/-): %q", rule)
+			logf("[PATHPOLICY] invalid ACL rule (no +/-): %q", rule)
 			continue
 		}
 
@@ -81,7 +80,7 @@ func parseACL(rules []string) []aclRule {
 
 		hp, err := ParseHopPredicate(predStr)
 		if err != nil {
-			log.Printf("[PATHPOLICY] invalid ACL hop predicate %q: %v", predStr, err)
+			logf("[PATHPOLICY] invalid ACL hop predicate %q: %v", predStr, err)
 			continue
 		}
 
@@ -147,7 +146,7 @@ func evaluateACLForInterface(rules []aclRule, iface snet.PathInterface) bool {
 func filterSequence(sequence string, paths []pathpool.CachedPath) []pathpool.CachedPath {
 	tokens, err := parseSequence(sequence)
 	if err != nil {
-		log.Printf("[PATHPOLICY] invalid sequence %q: %v", sequence, err)
+		logf("[PATHPOLICY] invalid sequence %q: %v", sequence, err)
 		return paths
 	}
 
