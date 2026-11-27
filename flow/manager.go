@@ -91,11 +91,20 @@ func (m *Manager) ObserveTx(metadata PacketMetadata, packetLength int, egressKin
 		flow.txPackets.Add(1)
 		flow.txBytes.Add(uint64(packetLength))
 		flow.lastSeenNano.Store(time.Now().UnixNano())
+		if !flow.needsUpdate(metadata, egressKind) {
+			snap := flow.snapshot()
+			m.mu.RUnlock()
+			return snap, false
+		}
+		// Metadata fields are not atomic; enrich them under the write lock.
+		m.mu.RUnlock()
+		m.mu.Lock()
 		flow.setEgressKind(egressKind)
 		flow.setTrafficClass(metadata.TrafficClass)
 		flow.enrichSCIONMetadata(metadata)
-		m.mu.RUnlock()
-		return flow.snapshot(), false
+		snap := flow.snapshot()
+		m.mu.Unlock()
+		return snap, false
 	}
 	m.mu.RUnlock()
 
