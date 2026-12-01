@@ -1,0 +1,48 @@
+--- # Small SCION topology for benchmarks (4 ASes, two paths 1-64512 -> 3-64534)
+#
+# Purpose: the large ring topology (scion-ring-3isd.topo, 12 ASes) keeps most of the CPU busy even
+# when idle, so benchmarks mostly measure CPU shortage. This topology keeps the AS names used by
+# config.sh, patch_topology.py and the bootstrap, but runs only four ASes.
+# Select it with SCION_TOPOLOGY=<path>/topology/scion-bench-small.topo.
+#
+# Missing compared to the ring topology: the path diversity needed by the path-policy and failover
+# tests (no peering link, no parallel core link, no dual homing). Use the ring topology for those.
+
+ASes:
+  # ISD 1: source side
+  "1-64512":
+    core: true
+    voting: true
+    authoritative: true
+    issuing: true
+    underlay: UDP/IPv4
+    mtu: 1472
+  "1-64513":
+    core: true
+    voting: true
+    authoritative: true
+    issuing: true
+    underlay: UDP/IPv4
+    mtu: 1472
+
+  # ISD 3: destination side
+  "3-64530":
+    core: true
+    voting: true
+    authoritative: true
+    issuing: true
+    underlay: UDP/IPv4
+    mtu: 1472
+  "3-64534":
+    cert_issuer: "3-64530"
+    underlay: UDP/IPv4
+    mtu: 1472
+
+links:
+  # Core triangle: 1-64512 reaches 3-64530 directly or through 1-64513.
+  - {a: "1-64512-A#11", b: "1-64513-A#21", linkAtoB: CORE, underlay: UDP/IPv4, mtu: 1472}
+  - {a: "1-64512-B#12", b: "3-64530-A#51", linkAtoB: CORE, underlay: UDP/IPv4, mtu: 1472}
+  - {a: "1-64513-B#22", b: "3-64530-B#52", linkAtoB: CORE, underlay: UDP/IPv4, mtu: 1472}
+
+  # Destination AS below the ISD 3 core.
+  - {a: "3-64530-C#53", b: "3-64534-A#201", linkAtoB: CHILD, underlay: UDP/IPv4, mtu: 1472}

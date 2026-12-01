@@ -99,6 +99,14 @@ if [[ "$CURRENT_LOG_LEVEL" != "error" ]]; then
     echo "warning=$LOG_LEVEL_WARNING" >> "$OUT_DIR/meta.txt"
 fi
 
+# Benchmarks are only comparable on an idle machine (cpu_idle was measured by write_bench_meta).
+CPU_IDLE="$(sed -n 's/^cpu_idle=//p' "$OUT_DIR/meta.txt" | head -1)"
+if [[ "$CPU_IDLE" =~ ^[0-9]+$ ]] && (( CPU_IDLE < 50 )); then
+    CPU_IDLE_WARNING="CPU only ${CPU_IDLE}% idle - results not comparable"
+    echo "[WARN] $CPU_IDLE_WARNING"
+    echo "warning=$CPU_IDLE_WARNING" >> "$OUT_DIR/meta.txt"
+fi
+
 # tsv_stats FILE KEYCOLS VALCOL CODECOL [KEY]: per key (tab-joined KEYCOLS, e.g. "1,2")
 # prints "key<TAB>median<TAB>min<TAB>max<TAB>n<TAB>ok" over column VALCOL, skipping the header.
 # A row counts as ok if its value is not "NA" and CODECOL is 0 or an HTTP code 200/301/302.
@@ -605,5 +613,11 @@ write_summary() {
 
 wait_profiling
 write_summary
+{
+    echo "loadavg=$(cat /proc/loadavg 2>/dev/null || echo NA)"
+    echo "cpu_idle=$(machine_cpu_idle)"
+    echo "--- vmstat 1 3"
+    vmstat 1 3 2>&1
+} > "$OUT_DIR/load-after.txt"
 echo ""
 echo "Results written to $OUT_DIR (summary.tsv, meta.txt, raw TSV and JSON files)"

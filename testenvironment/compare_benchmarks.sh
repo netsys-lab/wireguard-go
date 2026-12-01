@@ -38,6 +38,7 @@ warn_if_different() {
 
 echo "old: $OLD ($(meta_value "$OLD" commit))"
 echo "new: $NEW ($(meta_value "$NEW" commit))"
+echo "cpu_idle: old $(meta_value "$OLD" cpu_idle)%, new $(meta_value "$NEW" cpu_idle)%"
 echo ""
 
 if [[ -r "$OLD/summary.tsv" && -r "$NEW/summary.tsv" ]]; then
@@ -75,7 +76,7 @@ else
 fi
 
 echo ""
-for key in log_level client_mode mode scion cpu; do
+for key in log_level client_mode mode scion cpu topology; do
     warn_if_different "$key"
 done
 

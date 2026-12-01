@@ -22,6 +22,13 @@ meta_value() {
     echo "${v:-n/a}"
 }
 
+# meta_value_na KEY: like meta_value, but "NA" if missing (old meta.txt files without the field).
+meta_value_na() {
+    local v
+    v="$(sed -n "s/^$1=//p" "$RUN_DIR/meta.txt" | head -1)"
+    echo "${v:-NA}"
+}
+
 # median METRIC TARGET: median column of summary.tsv, "n/a" if missing.
 median() {
     local v
@@ -37,7 +44,7 @@ if [[ ! -s "$HISTORY" ]]; then
         for target in client plain; do
             for m in "${METRICS[@]}"; do printf '\t%s_%s' "$target" "$m"; done
         done
-        printf '\n'
+        printf '\ttopology\tcpu_idle\n'
     } >> "$HISTORY"
 fi
 
@@ -47,5 +54,5 @@ fi
     for target in client plain; do
         for m in "${METRICS[@]}"; do printf '\t%s' "$(median "$m" "$target")"; done
     done
-    printf '\n'
+    printf '\t%s\t%s\n' "$(meta_value_na topology)" "$(meta_value_na cpu_idle)"
 } >> "$HISTORY"
