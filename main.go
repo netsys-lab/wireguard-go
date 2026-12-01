@@ -128,7 +128,7 @@ func main() {
 		case "silent":
 			return device.LogLevelSilent
 		}
-		return device.LogLevelVerbose //changed for debugging
+		return device.LogLevelError
 	}()
 
 	// open TUN device (or use supplied fd)

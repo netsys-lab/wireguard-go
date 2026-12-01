@@ -463,3 +463,44 @@ func TestParseConfig_TrimsWhitespace(t *testing.T) {
 		t.Errorf("components count = %d, want 2", len(cfg.Components))
 	}
 }
+
+func TestEnabledMatchesShouldLog(t *testing.T) {
+	l, _, _ := captureLogger()
+	configs := []LogConfig{
+		{Level: LogInfo},
+		{Level: LogDebug, Components: map[Component]struct{}{}},
+		{Level: LogDebug, Components: map[Component]struct{}{ComponentPath: {}}},
+		{Level: LogError, Components: map[Component]struct{}{ComponentPath: {}}},
+	}
+	levels := []LogLevel{LogTrace, LogDebug, LogInfo, LogWarn, LogError}
+	comps := []Component{ComponentInit, ComponentPath, ComponentFlow}
+	for _, cfg := range configs {
+		l.SetConfig(cfg)
+		for _, lv := range levels {
+			for _, c := range comps {
+				if l.Enabled(lv, c) != l.shouldLog(lv, c) {
+					t.Errorf("Enabled differs from shouldLog for level %d comp %s", lv, c)
+				}
+			}
+		}
+	}
+}
+
+func TestLogEffectiveConfigAlwaysEmitted(t *testing.T) {
+	l, verbose, _ := captureLogger()
+	l.SetConfig(LogConfig{Level: LogError, Components: map[Component]struct{}{}})
+	LogEffectiveConfig(l, "test", false)
+	if len(*verbose) != 1 {
+		t.Fatalf("expected 1 config line, got %d", len(*verbose))
+	}
+	line := (*verbose)[0]
+	for _, want := range []string{"[SCION-LOG-CONFIG]", "source=test", "level=error",
+		"components=none", "go=go1.", "commit=", "modified=", "tags="} {
+		if !strings.Contains(line, want) {
+			t.Errorf("config line %q does not contain %q", line, want)
+		}
+	}
+	if strings.Contains(line, "dumps=") {
+		t.Errorf("config line %q still contains dump flags", line)
+	}
+}

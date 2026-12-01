@@ -257,7 +257,7 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 
 	k := key{src: src, dst: dst}
 
-	pp.log.Infof(scionlog.ComponentPath, "[SCION-PATH] event=cache-lookup src=%s dst=%s", src, dst)
+	pp.log.Debugf(scionlog.ComponentPath, "[SCION-PATH] event=cache-lookup src=%s dst=%s", src, dst)
 
 	lookupStart := time.Now()
 
@@ -289,7 +289,7 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 	lookupDur := time.Since(lookupStart)
 
 	if len(result) > 0 {
-		pp.log.Infof(scionlog.ComponentPath, "[SCION-PATH] event=cache-hit src=%s dst=%s valid=%d refreshSoon=%v elapsedMs=%d",
+		pp.log.Debugf(scionlog.ComponentPath, "[SCION-PATH] event=cache-hit src=%s dst=%s valid=%d refreshSoon=%v elapsedMs=%d",
 			src, dst, len(result), refreshSoon, lookupDur.Milliseconds())
 
 		if refreshSoon {
@@ -299,7 +299,7 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 		return result, nil
 	}
 
-	pp.log.Infof(scionlog.ComponentPath, "[SCION-PATH] event=cache-miss src=%s dst=%s elapsedMs=%d",
+	pp.log.Debugf(scionlog.ComponentPath, "[SCION-PATH] event=cache-miss src=%s dst=%s elapsedMs=%d",
 		src, dst, lookupDur.Milliseconds())
 
 	pp.RefreshAsync(src, dst, "cache-miss")

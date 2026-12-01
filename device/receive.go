@@ -524,7 +524,8 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 			if scionTr != nil {
 				ingressClass := header_parsing.ClassifyIngress(elem.packet)
 				if ingressClass == header_parsing.ClassPlainIP {
-					device.log.Verbosef("[CLASSIFY-INGRESS] plain IP, skipping SCION handling")
+					device.scionLog.Tracef(scionlog.ComponentFlow,
+						"[CLASSIFY-INGRESS] plain IP, skipping SCION handling")
 				} else {
 					// SCION transport: try SCMP first (informational and errors), then TCP/UDP
 					if scmpInfo, err := header_parsing.ExtractSCMPInfo(elem.packet); err == nil {
