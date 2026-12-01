@@ -50,11 +50,10 @@ func warning() {
 
 	fmt.Fprintln(os.Stderr, "┌──────────────────────────────────────────────────────┐")
 	fmt.Fprintln(os.Stderr, "│                                                      │")
-	fmt.Fprintln(os.Stderr, "│   Running wireguard-go is not required because this  │")
-	fmt.Fprintln(os.Stderr, "│   kernel has first class support for WireGuard. For  │")
-	fmt.Fprintln(os.Stderr, "│   information on installing the kernel module,       │")
-	fmt.Fprintln(os.Stderr, "│   please visit:                                      │")
-	fmt.Fprintln(os.Stderr, "│         https://www.wireguard.com/install/           │")
+	fmt.Fprintln(os.Stderr, "│   This is the SCION-IP translation (Scitra) fork     │")
+	fmt.Fprintln(os.Stderr, "│   of wireguard-go. The WireGuard kernel module       │")
+	fmt.Fprintln(os.Stderr, "│   cannot translate between IPv6 and SCION, so this   │")
+	fmt.Fprintln(os.Stderr, "│   userspace daemon is required for SCION traffic.    │")
 	fmt.Fprintln(os.Stderr, "│                                                      │")
 	fmt.Fprintln(os.Stderr, "└──────────────────────────────────────────────────────┘")
 }
