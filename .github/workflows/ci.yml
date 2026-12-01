@@ -2,9 +2,9 @@ name: CI Pipeline
 
 on:
   push:
-    branches: [ "develop", "feature/manual-path-override" ]
+    branches: [ "develop", "feature/manual-path-override", "integration" ]
   pull_request:
-    branches: [ "develop", "feature/manual-path-override" ]
+    branches: [ "develop", "feature/manual-path-override", "integration" ]
 
 jobs:
   unit-tests:
