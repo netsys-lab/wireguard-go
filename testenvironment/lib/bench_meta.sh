@@ -41,6 +41,7 @@ write_bench_meta() {
         echo "scion=$(git -C "$scion_dir" describe --tags --always 2>/dev/null || echo unknown)"
         echo "scitra_tun=$(dpkg-query -W -f='${Version}' scitra-tun 2>/dev/null || echo unknown)"
         echo "log_level=$log_level"
+        echo "build_tags=${WG_BUILD_TAGS-debug}"
         echo "client_mode=$client_mode"
         echo "cpu=$(lscpu 2>/dev/null | sed -n 's/^Model name:[[:space:]]*//p' | head -1)"
         echo "cores=$(nproc 2>/dev/null || echo unknown)"

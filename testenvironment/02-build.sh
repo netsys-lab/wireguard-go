@@ -40,7 +40,7 @@ build_wireguard_go() {
         (
             cd "$REPO_ROOT"
             GOTOOLCHAIN=local GOMODCACHE="$GO_MOD_CACHE" GOCACHE="$GO_BUILD_CACHE" GOPROXY=https://proxy.golang.org,direct \
-                "$GO_BIN" build -o "$REPO_WG_BINARY" .
+                "$GO_BIN" build -tags "${WG_BUILD_TAGS-debug}" -o "$REPO_WG_BINARY" .
         ) >>"$WG_BUILD_LOG" 2>&1 &
         build_pid=$!
     else
@@ -57,7 +57,7 @@ build_wireguard_go() {
             GOMODCACHE="$GO_MOD_CACHE" \
             GOCACHE="$GO_BUILD_CACHE" \
             GOPROXY=https://proxy.golang.org,direct \
-            bash -lc "cd '$REPO_ROOT' && '$GO_BIN' build -o '$REPO_WG_BINARY' ." \
+            bash -lc "cd '$REPO_ROOT' && '$GO_BIN' build -tags '${WG_BUILD_TAGS-debug}' -o '$REPO_WG_BINARY' ." \
             >>"$WG_BUILD_LOG" 2>&1 &
         build_pid=$!
     fi

@@ -96,20 +96,32 @@ func (l *Logger) shouldLog(level LogLevel, comp Component) bool {
 
 // Enabled reports whether a message of the given level and component would be
 // emitted by Tracef, Debugf, Infof or Warnf. Callers use it to skip expensive
-// argument preparation.
+// argument preparation. In builds without the "debug" build tag it reports false
+// for LogTrace and LogDebug.
 func (l *Logger) Enabled(level LogLevel, comp Component) bool {
+	if !compiledDebug && level < LogInfo {
+		return false
+	}
 	return l.shouldLog(level, comp)
 }
 
 // Tracef logs very detailed diagnostics (per packet / per path) via verbosef.
+// It does nothing in builds without the "debug" build tag.
 func (l *Logger) Tracef(comp Component, format string, args ...any) {
+	if !compiledDebug {
+		return
+	}
 	if l.shouldLog(LogTrace, comp) {
 		l.verbosef(format, args...)
 	}
 }
 
-// Debugf logs debug information via verbosef.
+// Debugf logs debug information via verbosef. It does nothing in builds without
+// the "debug" build tag.
 func (l *Logger) Debugf(comp Component, format string, args ...any) {
+	if !compiledDebug {
+		return
+	}
 	if l.shouldLog(LogDebug, comp) {
 		l.verbosef(format, args...)
 	}

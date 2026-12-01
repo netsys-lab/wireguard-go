@@ -22,6 +22,15 @@ func captureLogger() (*Logger, *[]string, *[]string) {
 	return l, verbose, errs
 }
 
+// requireDebugBuild skips tests that need Tracef/Debugf output, which only
+// exists in builds with the "debug" build tag.
+func requireDebugBuild(t *testing.T) {
+	t.Helper()
+	if !compiledDebug {
+		t.Skip("trace and debug logging is compiled out without the debug build tag")
+	}
+}
+
 func TestLogger_TraceSuppressedAtInfo(t *testing.T) {
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{Level: LogInfo})
@@ -74,6 +83,7 @@ func TestLogger_ErrorEmittedEvenAtErrorLevel(t *testing.T) {
 }
 
 func TestLogger_ComponentFilterSuppressesDebug(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{
 		Level: LogDebug,
@@ -109,6 +119,7 @@ func TestLogger_ComponentFilterDoesNotSuppressError(t *testing.T) {
 }
 
 func TestLogger_NilComponentEnablesAll(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{
 		Level:      LogDebug,
@@ -221,6 +232,7 @@ func TestLogger_WarnfSuppressedAtInfo(t *testing.T) {
 }
 
 func TestLogger_LevelHierarchy(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, errs := captureLogger()
 	l.SetConfig(LogConfig{Level: LogTrace})
 	l.Tracef(ComponentInit, "trace")
@@ -247,6 +259,7 @@ func TestLogger_LevelHierarchy(t *testing.T) {
 }
 
 func TestLogger_ConfigSwapPreservesState(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{Level: LogTrace})
 	l.Debugf(ComponentPath, "before swap")
@@ -295,6 +308,7 @@ func TestConfigFromEnv(t *testing.T) {
 }
 
 func TestLogger_ComponentFilterWithMultipleComponents(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{
 		Level: LogDebug,
@@ -323,6 +337,7 @@ func TestLogger_SuppressesInfoWhenLevelIsWarn(t *testing.T) {
 }
 
 func TestLogger_EmptyFormatString(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{Level: LogDebug})
 	l.Debugf(ComponentInit, "")
@@ -335,6 +350,7 @@ func TestLogger_EmptyFormatString(t *testing.T) {
 }
 
 func TestLogger_ManyArgs(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{Level: LogTrace})
 	args := make([]any, 100)
@@ -478,8 +494,9 @@ func TestEnabledMatchesShouldLog(t *testing.T) {
 		l.SetConfig(cfg)
 		for _, lv := range levels {
 			for _, c := range comps {
-				if l.Enabled(lv, c) != l.shouldLog(lv, c) {
-					t.Errorf("Enabled differs from shouldLog for level %d comp %s", lv, c)
+				want := l.shouldLog(lv, c) && (compiledDebug || lv >= LogInfo)
+				if l.Enabled(lv, c) != want {
+					t.Errorf("Enabled differs from expectation for level %d comp %s", lv, c)
 				}
 			}
 		}

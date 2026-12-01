@@ -97,6 +97,7 @@ sudo ./testenvironment.bash clean                            # down + remove gen
 | `LOG_LEVEL=error\|verbose\|debug` | log level of our client (default `verbose`; use `error` for benchmarks) |
 | `up --scitra-client` | runs the official Scitra-TUN in `Client` instead of our translator (fair baseline for benchmarks) |
 | `SCION_PATH_READY_TIMEOUT`, `SCION_PATH_READY_INTERVAL` | how long to wait for SCION paths at start-up (default 180 s, every 5 s) |
+| `WG_BUILD_TAGS=` | build tags of our client (default `debug`, which keeps trace and debug logs); set it empty (`WG_BUILD_TAGS=`) to build like a release, which is what benchmarks should measure |
 | `WG_PPROF_ADDR=127.0.0.1:6060` | starts a pprof endpoint in our client (needed for `run_benchmarks.sh --profile`) |
 
 `up` prints a summary at the end. A manual check:
@@ -139,6 +140,8 @@ sudo LOG_LEVEL=error SCION_DIR=/path/to/scion ./testenvironment.bash up   # low 
 ./run_reference_benchmarks.sh --out ../bench-runs/<name>                   # full set, about 30 minutes
 ./run_go_benchmarks.sh --out ../bench-runs/<name>                          # Go micro-benchmarks, no environment needed
 ```
+
+The test environment builds our client with `-tags debug` by default; for measurements like a release build, pass `WG_BUILD_TAGS=` (empty) to `up`, and `meta.txt` records `build_tags=`.
 
 Do **not** run `run_all.sh` between `up` and the benchmark: it restarts the environment with the default log level.
 
