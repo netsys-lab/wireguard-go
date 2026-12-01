@@ -54,7 +54,7 @@ func min(a, b int) int {
 	return b
 }
 
-func mustParseIP(t *testing.T, s string) net.IP {
+func mustParseIP(t testing.TB, s string) net.IP {
 	t.Helper()
 	ip := net.ParseIP(s)
 	if ip == nil {
@@ -63,7 +63,7 @@ func mustParseIP(t *testing.T, s string) net.IP {
 	return ip
 }
 
-func mustIA(t *testing.T, isd uint16, asn uint32) addr.IA {
+func mustIA(t testing.TB, isd uint16, asn uint32) addr.IA {
 	t.Helper()
 	ia, err := addr.IAFrom(addr.ISD(isd), addr.AS(asn))
 	if err != nil {
@@ -72,7 +72,7 @@ func mustIA(t *testing.T, isd uint16, asn uint32) addr.IA {
 	return ia
 }
 
-func LoadPackets(t *testing.T, rel string) [][]byte {
+func LoadPackets(t testing.TB, rel string) [][]byte {
 	t.Helper()
 	fn := filepath.Clean(rel)
 	f, err := os.Open(fn)
@@ -102,7 +102,7 @@ func LoadPackets(t *testing.T, rel string) [][]byte {
 	return out
 }
 
-func loadTestPath(t *testing.T, i int) path.Path {
+func loadTestPath(t testing.TB, i int) path.Path {
 	t.Helper()
 
 	//Load Raw Paths
