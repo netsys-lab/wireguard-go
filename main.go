@@ -10,6 +10,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 
 	"golang.org/x/sys/unix"
+
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/ipc"
@@ -32,7 +35,25 @@ const (
 	ENV_WG_TUN_FD             = "WG_TUN_FD"
 	ENV_WG_UAPI_FD            = "WG_UAPI_FD"
 	ENV_WG_PROCESS_FOREGROUND = "WG_PROCESS_FOREGROUND"
+	ENV_WG_PPROF_ADDR         = "WG_PPROF_ADDR"
 )
+
+// startPprof serves the net/http/pprof endpoints on the address in WG_PPROF_ADDR in a
+// background goroutine. It is only started when the variable is set and non-empty;
+// otherwise no port is opened. A failing listener is logged as an error and does not
+// stop the process.
+func startPprof(logger *device.Logger) {
+	addr := os.Getenv(ENV_WG_PPROF_ADDR)
+	if addr == "" {
+		return
+	}
+	go func() {
+		logger.Verbosef("pprof listening on %s", addr)
+		if err := http.ListenAndServe(addr, nil); err != nil {
+			logger.Errorf("pprof server: %v", err)
+		}
+	}()
+}
 
 func printUsage() {
 	fmt.Printf("Usage: %s [-f/--foreground] INTERFACE-NAME\n", os.Args[0])
@@ -254,6 +275,8 @@ func main() {
 	}
 
 	logger.Verbosef("Device started")
+
+	startPprof(logger)
 
 	errs := make(chan error)
 	term := make(chan os.Signal, 1)

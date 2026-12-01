@@ -8,7 +8,12 @@ Our implementation modifies the standard WireGuard client to act as a translator
 
 To help build, deploy, and verify our translation layer without invasive system-wide changes, we provide a complete, namespace-isolated test sandbox (`ip netns`). It simulates a full topology including a client, server, and the underlying SCION infrastructure.
 
- **For prerequisites, startup sequences, and debugging guides, please refer to our [Test Environment README](testenvironment/README.md).**
+## Tests and test environment
+
+- **Unit tests:** `go test ./...` (CI also runs `gofmt`, `go vet` and `go test -race ./...`).
+- **Test environment, integration tests and benchmarks:** a namespace-isolated SCION network on one Linux machine.
+  Prerequisites, start/stop, the 7 integration tests, benchmarks (running, raw results, comparing runs) and what CI runs
+  are described in the [test environment guide](testenvironment/README.md).
 
 ---
 

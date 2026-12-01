@@ -107,6 +107,7 @@ start_client() {
         export SCION_ENABLED=true
         export SCION_CONFIG_DIR='$SCION_CONFIG_DIR'
         export SCION_BOOTSTRAP_URL='$SCION_BOOTSTRAP_URL'
+        export WG_PPROF_ADDR='${WG_PPROF_ADDR:-}'
         $policy_export
         exec '$BIN_DIR/wireguard-go' --foreground '$WG_CLIENT_IFACE' >> '$LOGS_DIR/wg-client.log' 2>&1
     " &
@@ -127,6 +128,8 @@ start_client() {
     ip netns exec "$CLIENT_NS" ip -6 addr add "$WG_CLIENT_IPV6" dev "$WG_CLIENT_IFACE" 2>/dev/null || true
     ip netns exec "$CLIENT_NS" ip link set "$WG_CLIENT_IFACE" up
     ip netns exec "$CLIENT_NS" ip -6 route replace "$WG_SCION_ROUTE_PREFIX" dev "$WG_CLIENT_IFACE"
+    # Remember the log level so benchmark runs can record it.
+    echo "$LOG_LEVEL" > "$STATE_DIR/log-level"
 
     # Ordinary IPv4 traffic only. This establishes and verifies the WireGuard
     # tunnel without sending a SCION-mapped IPv6 packet through our translator.

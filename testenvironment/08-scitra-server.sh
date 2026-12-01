@@ -298,10 +298,12 @@ start_client_scitra() {
         "ip netns exec '$CLIENT_NS' ip link show '$SCITRA_TUN_IFACE' >/dev/null 2>&1"
     wait_for 10 "Client mapped IPv6 on Scitra TUN" \
         "namespace_has_ipv6 '$CLIENT_NS' '$SCITRA_TUN_IFACE' '$mapped'"
-    ip netns exec "$CLIENT_NS" ip -6 route show | grep -Eq "^fc00::/8 .*dev $SCITRA_TUN_IFACE([[:space:]]|$)" || {
+    # Scitra-TUN 0.2 adds the route only after a retry, so wait for it like on the target side.
+    if ! wait_for 10 "Client Scitra route fc00::/8" \
+        "ip netns exec '$CLIENT_NS' ip -6 route show | grep -Eq '^fc00::/8 .*dev $SCITRA_TUN_IFACE([[:space:]]|$)'"; then
         log_error "Client Scitra route fc00::/8 via $SCITRA_TUN_IFACE is missing"
         return 1
-    }
+    fi
 
     local target
     target="$(cat "$WEBSITE_IP_FILE")"
