@@ -148,14 +148,17 @@ func (pp *PathPool) refreshWorker(src, dst addr.IA, reason string, refreshID uin
 
 	// Replace old paths instead of appending.
 	// This avoids keeping stale or expired paths mixed with fresh ones.
-	entry.paths = entry.paths[:0]
+	// A fresh slice is built so that slices handed out earlier are never overwritten.
+	fresh := make([]CachedPath, 0, len(paths))
 
 	for _, p := range paths {
 		wrapped := WrapSnetPath(src, dst, p)
-		if !contains(entry.paths, wrapped.Fingerprint) {
-			entry.paths = append(entry.paths, wrapped)
+		if !contains(fresh, wrapped.Fingerprint) {
+			fresh = append(fresh, wrapped)
 		}
 	}
+
+	entry.paths = fresh
 
 	entry.lastRefresh = time.Now()
 	entry.lastError = nil

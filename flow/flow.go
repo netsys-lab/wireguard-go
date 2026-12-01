@@ -22,6 +22,9 @@ const (
 // Flow is the mutable, internal state of one tracked connection. Identity fields
 // are written once at creation; counters and lastSeen are updated lock-free via
 // atomics. Callers outside the package only ever see a Snapshot copy.
+//
+// All other fields are not atomic: they are written only while holding
+// Manager.mu for writing (Lock) and may be read under the read lock.
 type Flow struct {
 	id        ID
 	ipVersion uint8
@@ -129,6 +132,27 @@ func (f *Flow) setTrafficClass(class TrafficClass) {
 	if f.trafficClass == ClassUnclassified {
 		f.trafficClass = class
 	}
+}
+
+// needsUpdate reports whether any of the enrichment setters would change the
+// flow for this packet. It only reads, so it is safe under the read lock.
+func (f *Flow) needsUpdate(metadata PacketMetadata, kind EgressKind) bool {
+	if (f.egressKind == EgressUnknown || f.egressKind == "") && f.egressKind != kind {
+		return true
+	}
+	if f.trafficClass == ClassUnclassified && metadata.TrafficClass != ClassUnclassified {
+		return true
+	}
+	if f.srcIA == "" && metadata.SrcIA != "" {
+		return true
+	}
+	if f.dstIA == "" && metadata.DstIA != "" {
+		return true
+	}
+	if !f.scionDstIP.IsValid() && metadata.SCIONDstIP.IsValid() {
+		return true
+	}
+	return false
 }
 
 // getTrafficClass returns the traffic class stored on the flow.

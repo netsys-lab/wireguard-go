@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -642,4 +643,56 @@ func TestRefreshAsync_RefreshIDMonotonicallyIncreases(t *testing.T) {
 	if s2.ID <= s1.ID {
 		t.Errorf("refresh IDs should increase: s1.ID=%d s2.ID=%d", s1.ID, s2.ID)
 	}
+}
+
+func TestGetConcurrentWithRefreshNoRace(t *testing.T) {
+	src, _ := addr.ParseIA("1-ff00:0:110")
+	dst, _ := addr.ParseIA("1-ff00:0:111")
+
+	exp := time.Now().Add(time.Hour)
+	mock := &MockRetriever{
+		PathsToReturn: []snet.Path{
+			createPath(src, dst, 1, exp, "127.0.0.1", 30041),
+			createPath(src, dst, 2, exp, "127.0.0.2", 30042),
+			createPath(src, dst, 3, exp, "127.0.0.3", 30043),
+		},
+	}
+
+	pp := NewPathPool(mock, noopLog)
+	pp.Add(src, dst, mock.PathsToReturn)
+
+	const goroutines = 4
+	const iterations = 200
+
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+
+	for g := 0; g < goroutines; g++ {
+		wg.Add(2)
+
+		go func() {
+			defer wg.Done()
+
+			for i := 0; i < iterations; i++ {
+				paths, err := pp.Get(ctx, src, dst)
+				if err == nil {
+					for _, p := range paths {
+						_ = p.Fingerprint
+					}
+				}
+			}
+		}()
+
+		go func() {
+			defer wg.Done()
+
+			for i := 0; i < iterations; i++ {
+				pp.refreshWorker(src, dst, "test", uint64(i))
+			}
+		}()
+	}
+
+	wg.Wait()
+	pp.Close()
 }

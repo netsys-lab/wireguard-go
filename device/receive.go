@@ -523,7 +523,8 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				continue
 			}
 
-			if device.translator != nil {
+			scionTr := device.scionTranslator()
+			if scionTr != nil {
 				ingressClass := header_parsing.ClassifyIngress(elem.packet)
 				if ingressClass == header_parsing.ClassPlainIP {
 					device.log.Verbosef("[CLASSIFY-INGRESS] plain IP, skipping SCION handling")
@@ -542,7 +543,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										// pass original decrypted packet unchanged to TUN
 									} else if snap.TrafficClass == flow.ClassMappedSCION {
 										device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] hit flow=%d via=scmp-quote protocol=%d", snap.ID, qt.Protocol)
-										translated, err := device.translator.TranslateIngress(elem.packet, nil)
+										translated, err := scionTr.TranslateIngress(elem.packet, nil)
 										if err != nil {
 											device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
 											continue
@@ -567,7 +568,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION->IP] flow=%d SCMP-error restored dst=%s", snap.ID, snap.LocalEndpoint.Addr.String())
 									} else {
 										oldLen := len(elem.packet)
-										translated, err := device.translator.TranslateIngress(elem.packet, nil)
+										translated, err := scionTr.TranslateIngress(elem.packet, nil)
 										if err != nil {
 											device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
 											continue
@@ -609,7 +610,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									var restored []byte
 									var err error
 									if scmpInfo.Family == header_parsing.SCMPFamilyTraceroute {
-										translated, err2 := device.translator.TranslateIngress(elem.packet, nil)
+										translated, err2 := scionTr.TranslateIngress(elem.packet, nil)
 										if err2 != nil {
 											device.log.Verbosef("[SCMP->ICMP6] translate failed flow=%d err=%v", snap.ID, err2)
 											continue
@@ -629,9 +630,9 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										}
 									} else {
 										// Echo: try flow-based, fallback to stateless patch
-										restored, err = device.translator.TranslateIngressWithFlow(elem.packet, snap.LocalEndpoint.Addr, snap.LocalEndpoint.Port, snap.RemoteEndpoint.Addr, snap.RemoteEndpoint.Port)
+										restored, err = scionTr.TranslateIngressWithFlow(elem.packet, snap.LocalEndpoint.Addr, snap.LocalEndpoint.Port, snap.RemoteEndpoint.Addr, snap.RemoteEndpoint.Port)
 										if err != nil {
-											translated, err2 := device.translator.TranslateIngress(elem.packet, nil)
+											translated, err2 := scionTr.TranslateIngress(elem.packet, nil)
 											if err2 != nil {
 												device.log.Verbosef("[SCMP->ICMP6] translate failed %v", err2)
 												continue
@@ -671,7 +672,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 						if tup.Protocol != flow.ProtocolTCP && tup.Protocol != flow.ProtocolUDP {
 							// stateless for other protos
 							oldLen := len(elem.packet)
-							translated, err := device.translator.TranslateIngress(elem.packet, nil)
+							translated, err := scionTr.TranslateIngress(elem.packet, nil)
 							if err != nil {
 								device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
 								continue
@@ -697,7 +698,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									// pass original decrypted packet unchanged to TUN
 								} else if snap.TrafficClass == flow.ClassMappedSCION {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] hit flow=%d class=mapped", snap.ID)
-									restored, err := device.translator.TranslateIngressWithFlow(elem.packet, snap.LocalEndpoint.Addr, snap.LocalEndpoint.Port, snap.RemoteEndpoint.Addr, snap.RemoteEndpoint.Port)
+									restored, err := scionTr.TranslateIngressWithFlow(elem.packet, snap.LocalEndpoint.Addr, snap.LocalEndpoint.Port, snap.RemoteEndpoint.Addr, snap.RemoteEndpoint.Port)
 									if err != nil {
 										device.log.Verbosef("[SCION->IP] restore failed flow=%d err=%v", snap.ID, err)
 										continue
@@ -712,7 +713,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 								} else {
 									// Unclassified: fallback stateless
 									oldLen := len(elem.packet)
-									translated, err := device.translator.TranslateIngress(elem.packet, nil)
+									translated, err := scionTr.TranslateIngress(elem.packet, nil)
 									if err != nil {
 										device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
 										continue
@@ -734,7 +735,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 								if header_parsing.IsTranslatedIngressPort(tup.DstPort) {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] no-flow dstPort=%d action=translate", tup.DstPort)
 									oldLen := len(elem.packet)
-									translated, err := device.translator.TranslateIngress(elem.packet, nil)
+									translated, err := scionTr.TranslateIngress(elem.packet, nil)
 									if err != nil {
 										device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
 										continue
@@ -763,7 +764,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 					} else {
 						// Neither SCMP nor TCP/UDP: fallback stateless for other SCION (e.g., SCMP error without quoted)
 						oldLen := len(elem.packet)
-						translated, err := device.translator.TranslateIngress(elem.packet, nil)
+						translated, err := scionTr.TranslateIngress(elem.packet, nil)
 						if err != nil {
 							device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
 							continue

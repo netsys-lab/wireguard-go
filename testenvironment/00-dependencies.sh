@@ -60,7 +60,7 @@ fi
 for cmd in scitra-tun scion2ip; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         log_error "Missing prerequisite: $cmd"
-        log_error "Please install the scitra-tun packages. See README.md."
+        log_error "Please install the scitra-tun and scion2ip packages (scion2ip was part of scion++-tools before). See README.md."
         exit 1
     fi
 done
