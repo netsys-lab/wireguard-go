@@ -49,7 +49,7 @@ echo "deb [arch=amd64 signed-by=/usr/share/keyrings/scion-lcschulz.gpg] https://
 
 # Install packages
 sudo apt-get update
-sudo apt-get install -y scitra-tun scion++-tools
+sudo apt-get install -y scitra-tun scion2ip   # scion2ip was part of scion++-tools before
 ```
 
 ---

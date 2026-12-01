@@ -268,6 +268,7 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 	entry, ok := pp.cache[k]
 
 	var valid []CachedPath
+	var result []CachedPath
 	var refreshSoon bool
 
 	if ok && len(entry.paths) > 0 {
@@ -276,6 +277,10 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 
 		if len(valid) > 0 {
 			refreshSoon = shouldRefreshSoon(valid, pp.refreshBeforeExpiry)
+
+			// Copy while the lock is held; refreshWorker may rewrite the entry afterwards.
+			result = make([]CachedPath, len(valid))
+			copy(result, valid)
 		}
 	}
 
@@ -283,16 +288,14 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 
 	lookupDur := time.Since(lookupStart)
 
-	if len(valid) > 0 {
+	if len(result) > 0 {
 		pp.log.Infof(scionlog.ComponentPath, "[SCION-PATH] event=cache-hit src=%s dst=%s valid=%d refreshSoon=%v elapsedMs=%d",
-			src, dst, len(valid), refreshSoon, lookupDur.Milliseconds())
+			src, dst, len(result), refreshSoon, lookupDur.Milliseconds())
 
 		if refreshSoon {
 			pp.RefreshAsync(src, dst, "expiry-soon")
 		}
 
-		result := make([]CachedPath, len(valid))
-		copy(result, valid)
 		return result, nil
 	}
 

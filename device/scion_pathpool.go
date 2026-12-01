@@ -2,6 +2,8 @@ package device
 
 import (
 	"encoding/json"
+
+	pathcache "golang.zx2c4.com/wireguard/translator/pathpool"
 )
 
 /*
@@ -12,11 +14,15 @@ frontend for path selection display and the future Paths-per-Flow UI.
 */
 
 func (device *Device) SCIONPathSnapshotJSON() (string, error) {
-	if device == nil || device.pathPool == nil {
+	var pathPool *pathcache.PathPool
+	if device != nil {
+		pathPool = device.scionPathPool()
+	}
+	if pathPool == nil {
 		return `{"strategy":"","pairs":[]}`, nil
 	}
 
-	snapshot := device.pathPool.Snapshot()
+	snapshot := pathPool.Snapshot()
 
 	raw, err := json.Marshal(snapshot)
 	if err != nil {

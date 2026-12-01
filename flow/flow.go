@@ -1,12 +1,15 @@
 package flow
 
 import (
+	"log"
 	"net/netip"
 	"sync/atomic"
 	"time"
 )
 
-// TrafficClass identifies the packet classification for fast-path routing
+// TrafficClass identifies how a flow is carried: plain IP, mapped SCION
+// (fc00::/8 IPv6 translated by the translator) or native SCION (app already
+// sends SCION/UDP). The values mirror header_parsing.Class* constants.
 type TrafficClass uint8
 
 const (
@@ -16,6 +19,12 @@ const (
 	ClassUnclassified TrafficClass = 255
 )
 
+// Flow is the mutable, internal state of one tracked connection. Identity fields
+// are written once at creation; counters and lastSeen are updated lock-free via
+// atomics. Callers outside the package only ever see a Snapshot copy.
+//
+// All other fields are not atomic: they are written only while holding
+// Manager.mu for writing (Lock) and may be read under the read lock.
 type Flow struct {
 	id        ID
 	ipVersion uint8
@@ -34,6 +43,14 @@ type Flow struct {
 	dstIA        string
 	createdAt    time.Time
 
+	// Socket tuple as seen by the app on the phone (reported in NewFlowEvent so
+	// the Android side can look up the owning app). Equals local/remote for
+	// plain IP and mapped SCION; for native SCION it is the outer UDP tuple
+	// towards the border router. Immutable after creation.
+	socketProtocol uint8
+	socketLocal    Endpoint
+	socketRemote   Endpoint
+
 	// Atomic counters for lock-free updates
 	txPackets atomic.Uint64
 	txBytes   atomic.Uint64
@@ -44,6 +61,8 @@ type Flow struct {
 	lastSeenNano atomic.Int64
 }
 
+// snapshot returns an immutable copy of the flow, loading all atomic counters.
+// It is the only way flow state leaves the Manager.
 func (f *Flow) snapshot() Snapshot {
 	return Snapshot{
 		ID:             f.id,
@@ -65,7 +84,19 @@ func (f *Flow) snapshot() Snapshot {
 		RxBytes:        f.rxBytes.Load(),
 		CreatedAt:      f.createdAt,
 		LastSeen:       time.Unix(0, f.lastSeenNano.Load()),
+		SocketProtocol: f.socketProtocol,
+		SocketLocal:    f.socketLocal,
+		SocketRemote:   f.socketRemote,
 	}
+}
+
+// initSocket sets the socket tuple of a newly created flow. local/remote are
+// the endpoints from the app's point of view. Must be called before the flow
+// is published in the Manager maps.
+func (f *Flow) initSocket(protocol uint8, local, remote Endpoint) {
+	f.socketProtocol = protocol
+	f.socketLocal = local
+	f.socketRemote = remote
 }
 
 // enrichSCIONMetadata copies SCION-specific metadata from a packet into the
@@ -88,6 +119,9 @@ func (f *Flow) enrichSCIONMetadata(metadata PacketMetadata) {
 // It does not silently overwrite a non-unknown kind with a different non-unknown kind.
 func (f *Flow) setEgressKind(kind EgressKind) {
 	if f.egressKind == EgressUnknown || f.egressKind == "" {
+		if kind != EgressUnknown && kind != "" {
+			log.Printf("[FLOW-DEBUG] [Flow] Flow id=%d promoted egressKind: '%s' -> '%s'", f.id, f.egressKind, kind)
+		}
 		f.egressKind = kind
 	}
 }
@@ -100,7 +134,28 @@ func (f *Flow) setTrafficClass(class TrafficClass) {
 	}
 }
 
-// getTrafficClass returns the traffic class for this flow
+// needsUpdate reports whether any of the enrichment setters would change the
+// flow for this packet. It only reads, so it is safe under the read lock.
+func (f *Flow) needsUpdate(metadata PacketMetadata, kind EgressKind) bool {
+	if (f.egressKind == EgressUnknown || f.egressKind == "") && f.egressKind != kind {
+		return true
+	}
+	if f.trafficClass == ClassUnclassified && metadata.TrafficClass != ClassUnclassified {
+		return true
+	}
+	if f.srcIA == "" && metadata.SrcIA != "" {
+		return true
+	}
+	if f.dstIA == "" && metadata.DstIA != "" {
+		return true
+	}
+	if !f.scionDstIP.IsValid() && metadata.SCIONDstIP.IsValid() {
+		return true
+	}
+	return false
+}
+
+// getTrafficClass returns the traffic class stored on the flow.
 func (f *Flow) getTrafficClass() TrafficClass {
 	return f.trafficClass
 }

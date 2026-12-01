@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopacket/gopacket"
@@ -267,7 +268,7 @@ type Translator struct {
 	cache        PathPool
 	localIA      addr.IA
 	brAddr       *net.UDPAddr // BR address for same-AS fallback
-	policyEngine *pathpolicy.Engine
+	policyEngine atomic.Pointer[pathpolicy.Engine]
 
 	ifaceName string
 
@@ -281,7 +282,14 @@ type Translator struct {
 
 	dispatchedPorts DispatchPortRange
 
+	overrideResolver func(pkt []byte, srcIA, dstIA addr.IA) string
+
 	log *scionlog.Logger
+}
+
+// SetPathOverrideResolver sets an optional callback to resolve a manual path override fingerprint.
+func (t *Translator) SetPathOverrideResolver(fn func(pkt []byte, srcIA, dstIA addr.IA) string) {
+	t.overrideResolver = fn
 }
 
 func (t *Translator) SetDispatchedPorts(r DispatchPortRange) {
@@ -331,13 +339,23 @@ func NewTranslator(cache PathPool, localIA addr.IA, brAddr *net.UDPAddr, ifaceNa
 	}
 }
 
-// SetPolicyEngine sets the path policy engine for policy-based path selection.
+// SetPolicyEngine atomically sets the path policy engine for policy-based path selection.
 // If nil, the translator falls back to first-valid path selection.
 func (t *Translator) SetPolicyEngine(engine *pathpolicy.Engine) {
-	t.policyEngine = engine
+	t.policyEngine.Store(engine)
 	if engine != nil {
 		log.Printf("[TRANSLATE] path policy engine configured")
+	} else {
+		log.Printf("[TRANSLATE] path policy engine cleared (falling back to first-valid)")
 	}
+}
+
+// PolicyEngine atomically loads and returns the current path policy engine (or nil).
+func (t *Translator) PolicyEngine() *pathpolicy.Engine {
+	if t == nil {
+		return nil
+	}
+	return t.policyEngine.Load()
 }
 
 const (
@@ -350,7 +368,11 @@ type PathPool interface {
 }
 
 func (t *Translator) ReadOutboundPacket(pkt []byte, dstIP net.IP, srcIP net.IP, hostPort int, isIPv6 bool) ([]byte, error) {
-	t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] enter pkt=%s srcIP=%s dstIP=%s hostPort=%d isIPv6=%v localIA=%s brAddr=%s",
+	return t.ReadOutboundPacketWithOverride(pkt, dstIP, srcIP, hostPort, isIPv6, "")
+}
+
+func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, srcIP net.IP, hostPort int, isIPv6 bool, overrideFP string) ([]byte, error) {
+	t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] enter pkt=%s srcIP=%s dstIP=%s hostPort=%d isIPv6=%v localIA=%s brAddr=%s overrideFP=%s",
 		packetSummary(pkt),
 		ipString(srcIP),
 		ipString(dstIP),
@@ -358,6 +380,7 @@ func (t *Translator) ReadOutboundPacket(pkt []byte, dstIP net.IP, srcIP net.IP, 
 		isIPv6,
 		t.localIA,
 		udpAddrString(t.brAddr),
+		overrideFP,
 	)
 
 	if !isIPv6 {
@@ -379,7 +402,7 @@ func (t *Translator) ReadOutboundPacket(pkt []byte, dstIP net.IP, srcIP net.IP, 
 	t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] SCION-mapped destination detected dstIP=%s", ipString(dstIP))
 
 	t.log.Infof(scionlog.ComponentPath, "HIER mussen wir eigentlich schon als srcIP die IP des WG Interface ubergeben.")
-	newpkt, nextHop, err := t.TranslateEgress(pkt, srcIP, hostPort, nil)
+	newpkt, nextHop, err := t.TranslateEgressWithOverride(pkt, srcIP, hostPort, nil, overrideFP)
 	if err != nil {
 		t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] TranslateEgress failed srcIP=%s dstIP=%s hostPort=%d err=%v",
 			ipString(srcIP),
@@ -400,6 +423,10 @@ func (t *Translator) ReadOutboundPacket(pkt []byte, dstIP net.IP, srcIP net.IP, 
 }
 
 func (t *Translator) getPathFromCache(srcIA, dstIA addr.IA) (path.Path, error) {
+	return t.getPathFromCacheWithOverride(srcIA, dstIA, "")
+}
+
+func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, overrideFP string) (path.Path, error) {
 	t.log.Infof(scionlog.ComponentPath, "[PATHLOOKUP] enter srcIA=%s dstIA=%s", srcIA, dstIA)
 
 	if srcIA == dstIA {
@@ -464,14 +491,32 @@ func (t *Translator) getPathFromCache(srcIA, dstIA addr.IA) (path.Path, error) {
 	}
 
 	//Path Selection Criteria
-	//Use policy engine if available, otherwise select first path.
+	//1. If manual override is specified, look for matching fingerprint in CachedPaths.
+	//2. Otherwise use policy engine if available, or select first valid path.
 	var selectedcachedpath pathpool.CachedPath
-	if t.policyEngine != nil {
-		selectedcachedpath = t.selectPathWithPolicy(CachedPaths, srcIA, dstIA)
-		log.Print("[PATHPOOL] using path policy")
-	} else {
-		selectedcachedpath = selectPath(CachedPaths)
-		log.Print("[PATHPOOL] NOT using path policy")
+	var overrideFound bool
+	if overrideFP != "" {
+		for _, cp := range CachedPaths {
+			if cp.Fingerprint == overrideFP {
+				selectedcachedpath = cp
+				overrideFound = true
+				t.log.Infof(scionlog.ComponentPath, "[PATHPOOL] using manual flow path override fp=%s nextHop=%v", cp.Fingerprint, cp.NextHop)
+				break
+			}
+		}
+		if !overrideFound {
+			t.log.Infof(scionlog.ComponentPath, "[PATHPOOL] manual path override fp=%s not found among %d cached paths; falling back to policy/default", overrideFP, len(CachedPaths))
+		}
+	}
+
+	if !overrideFound {
+		if t.policyEngine.Load() != nil {
+			selectedcachedpath = t.selectPathWithPolicy(CachedPaths, srcIA, dstIA)
+			log.Print("[PATHPOOL] using path policy")
+		} else {
+			selectedcachedpath = selectPath(CachedPaths)
+			log.Print("[PATHPOOL] NOT using path policy")
+		}
 	}
 
 	meta := selectedcachedpath.Path.Metadata()
@@ -518,12 +563,17 @@ func selectPath(paths []pathpool.CachedPath) pathpool.CachedPath {
 // matching (protocol, ports, DSCP) happens in selectPathsWithFullInfo which
 // is called from TranslateEgress where the parsed packet is available.
 func (t *Translator) selectPathWithPolicy(paths []pathpool.CachedPath, srcIA, dstIA addr.IA) pathpool.CachedPath {
+	engine := t.policyEngine.Load()
+	if engine == nil {
+		return paths[0]
+	}
+
 	info := pathpolicy.PacketInfo{
 		SrcIA: srcIA,
 		DstIA: dstIA,
 	}
 
-	selected := t.policyEngine.SelectPaths(info, paths)
+	selected := engine.SelectPaths(info, paths)
 	if len(selected) > 0 {
 		return selected[0]
 	}
@@ -537,10 +587,11 @@ func (t *Translator) selectPathWithPolicy(paths []pathpool.CachedPath, srcIA, ds
 // for fine-grained matcher evaluation. Called from TranslateEgress after
 // the packet has been parsed so protocol, ports, and DSCP are known.
 func (t *Translator) SelectPathsWithFullInfo(paths []pathpool.CachedPath, info pathpolicy.PacketInfo) []pathpool.CachedPath {
-	if t.policyEngine == nil {
+	engine := t.policyEngine.Load()
+	if engine == nil {
 		return paths
 	}
-	return t.policyEngine.SelectPaths(info, paths)
+	return engine.SelectPaths(info, paths)
 }
 
 type GetPathFunc func(srcIA, dstIA addr.IA) (path.Path, error)
@@ -559,6 +610,10 @@ type GetPathFunc func(srcIA, dstIA addr.IA) (path.Path, error)
 //   - The same-AS (empty path) outer UDP destination port is the inner L4
 //     destination port for TCP/UDP and DefaultSCIONEndhostPort for SCMP.
 func (t *Translator) TranslateEgress(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc) ([]byte, *net.UDPAddr, error) {
+	return t.TranslateEgressWithOverride(pktData, hostIP, hostPort, getPath, "")
+}
+
+func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc, overrideFP string) ([]byte, *net.UDPAddr, error) {
 	if len(pktData) < 40 {
 		return nil, nil, errors.New("packet too short for IPv6")
 	}
@@ -616,11 +671,15 @@ func (t *Translator) TranslateEgress(pktData []byte, hostIP net.IP, hostPort int
 		return nil, nil, fmt.Errorf("localIA not configured (t.localIA=%v)", t.localIA)
 	}
 
+	if overrideFP == "" && t.overrideResolver != nil {
+		overrideFP = t.overrideResolver(pktData, srcIA, dstIA)
+	}
+
 	var selectedPath path.Path
 	if getPath != nil {
 		selectedPath, err = getPath(srcIA, dstIA)
 	} else {
-		selectedPath, err = t.getPathFromCache(srcIA, dstIA)
+		selectedPath, err = t.getPathFromCacheWithOverride(srcIA, dstIA, overrideFP)
 	}
 
 	if err != nil {

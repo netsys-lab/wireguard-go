@@ -30,6 +30,8 @@ import (
 	"golang.zx2c4.com/wireguard/tun"
 )
 
+// ipToNetipAddr converts a net.IP to netip.Addr, unmapping IPv4-in-IPv6 so IPv4
+// addresses compare equal to their 4-byte form. Invalid input yields the zero Addr.
 func ipToNetipAddr(ip net.IP) netip.Addr {
 	if ip4 := ip.To4(); ip4 != nil {
 		var b [4]byte
@@ -233,6 +235,15 @@ func (peer *Peer) keepKeyFreshSending() {
 	}
 }
 
+// RoutineReadFromTUN reads outgoing packets from the TUN device (egress).
+// For every packet it
+//  1. classifies it (plain IP, mapped SCION fc00::/8, native SCION),
+//  2. records/updates the flow via flowManager.ObserveTx and, for SCION,
+//     registers the IA pair and wire tuple for later ingress matching,
+//  3. translates mapped SCION packets (or queues them while paths are pending),
+//  4. looks up the WireGuard peer and hands the packet to the encryption queue.
+//
+// This is the only place where flows are created in production.
 func (device *Device) RoutineReadFromTUN() {
 	defer func() {
 		device.log.Verbosef("Routine: TUN reader - stopped")
@@ -282,6 +293,7 @@ func (device *Device) RoutineReadFromTUN() {
 			pkt := bufs[i][offset : offset+sizes[i]]
 
 			elem.packet = pkt
+			scionTr := device.scionTranslator()
 
 			// lookup peer
 			var peer *Peer
@@ -343,6 +355,7 @@ func (device *Device) RoutineReadFromTUN() {
 								TrafficClass: flow.ClassNativeSCION,
 							}
 							// EgressKind scion for native
+							md = withOuterSocketTuple(md, pkt)
 							snap, created := device.flowManager.ObserveTx(md, len(pkt), "scion")
 							if created {
 								device.log.Verbosef("Flow created: id=%d egress=%s class=native protocol=%s", snap.ID, snap.EgressKind, snap.ProtocolName())
@@ -377,6 +390,7 @@ func (device *Device) RoutineReadFromTUN() {
 									DstIA:        scmpInfo.DstIA.String(),
 									TrafficClass: flow.ClassNativeSCION,
 								}
+								md = withOuterSocketTuple(md, pkt)
 								snap, created := device.flowManager.ObserveTx(md, len(pkt), "scion")
 								// Checkpoint C — Flow after ObserveTx
 								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] flow=%d class=native egress=scion protocol=SCMP", snap.ID)
@@ -428,7 +442,7 @@ func (device *Device) RoutineReadFromTUN() {
 
 				dstIP := net.IP(dst)
 				peer = device.allowedips.Lookup(dst)
-				if device.translator != nil && header_parsing.IsSCIONMapped(dstIP) {
+				if scionTr != nil && header_parsing.IsSCIONMapped(dstIP) {
 					if ptb := checkAndGeneratePTB(pkt); ptb != nil {
 						device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] IPv6 MTU exceeded, dropping packet and sending PTB len=%d", len(pkt))
 						ptbBuf := make([]byte, offset+len(ptb))
@@ -454,7 +468,7 @@ func (device *Device) RoutineReadFromTUN() {
 					if device.flowManager != nil {
 						if md, err := flow.ParsePacketMetadata(pkt); err == nil {
 							var scionSrcIA, scionDstIA addr.IA
-							mapped, mapErr := device.translator.MappedDestinationFor(dstIP)
+							mapped, mapErr := scionTr.MappedDestinationFor(dstIP)
 							if mapErr == nil {
 								md.SrcIA = mapped.SrcIA.String()
 								md.DstIA = mapped.DstIA.String()
@@ -484,7 +498,7 @@ func (device *Device) RoutineReadFromTUN() {
 							if mapErr == nil && (md.Protocol == flow.ProtocolTCP || md.Protocol == flow.ProtocolUDP) {
 								// Resolve actual src host (translator reachable)
 								var srcHostIP net.IP
-								if ip4, err := device.translator.WGSrcIPv4(); err == nil {
+								if ip4, err := scionTr.WGSrcIPv4(); err == nil {
 									srcHostIP = ip4
 								} else {
 									srcHostIP = net.IP(pkt[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len])
@@ -500,6 +514,15 @@ func (device *Device) RoutineReadFromTUN() {
 						}
 					}
 
+					var overrideFP string
+					if mappedFlowID != 0 {
+						device.flowOverrideMu.RLock()
+						if device.flowOverrides != nil {
+							overrideFP = device.flowOverrides[mappedFlowID]
+						}
+						device.flowOverrideMu.RUnlock()
+					}
+
 					srcIP := net.IP(pkt[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len])
 					// SCION endhost/control port. Kept for call-site
 					// compatibility; the translator derives the outer UDP
@@ -507,22 +530,23 @@ func (device *Device) RoutineReadFromTUN() {
 					// data flows, DefaultSCIONEndhostPort for SCMP/ICMPv6).
 					hostPort := int(header_parsing.DefaultSCIONEndhostPort)
 					start := time.Now()
-					newpkt, err := device.translator.ReadOutboundPacket(pkt, dstIP, srcIP, hostPort, true)
+					newpkt, err := scionTr.ReadOutboundPacketWithOverride(pkt, dstIP, srcIP, hostPort, true, overrideFP)
 					translateDur := time.Since(start)
 					if err != nil {
 						if errors.Is(err, pathpool.ErrPathPending) {
-							mapped, iaErr := device.translator.MappedDestinationFor(dstIP)
+							mapped, iaErr := scionTr.MappedDestinationFor(dstIP)
 							if iaErr != nil {
 								device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=ia-extract err=%v", packetID, iaErr)
 								continue
 							}
 
-							if device.pendingSCION == nil {
+							pending := device.scionPending()
+							if pending == nil {
 								device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=pending-nil src=%s dst=%s", packetID, mapped.SrcIA, mapped.DstIA)
 								continue
 							}
 
-							device.pendingSCION.Enqueue(mapped.SrcIA, mapped.DstIA, pkt, true, hostPort, packetID)
+							pending.Enqueue(mapped.SrcIA, mapped.DstIA, pkt, true, hostPort, packetID)
 							device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=queued-pending src=%s dst=%s bytes=%d", packetID, mapped.SrcIA, mapped.DstIA, len(pkt))
 							continue
 						}
@@ -579,6 +603,7 @@ func (device *Device) RoutineReadFromTUN() {
 									DstIA:        tup.DstIA.String(),
 									TrafficClass: flow.ClassNativeSCION,
 								}
+								md = withOuterSocketTuple(md, pkt)
 								snap, created := device.flowManager.ObserveTx(md, len(pkt), "scion")
 								if created {
 									device.log.Verbosef("Flow created: id=%d egress=%s class=native", snap.ID, snap.EgressKind)
@@ -610,6 +635,7 @@ func (device *Device) RoutineReadFromTUN() {
 										DstIA:        scmpInfo.DstIA.String(),
 										TrafficClass: flow.ClassNativeSCION,
 									}
+									md = withOuterSocketTuple(md, pkt)
 									snap, created := device.flowManager.ObserveTx(md, len(pkt), "scion")
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] flow=%d class=native egress=scion protocol=SCMP", snap.ID)
 									if created {

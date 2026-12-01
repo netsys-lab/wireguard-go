@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+// Snapshot is an immutable, point-in-time copy of a Flow. It is safe to pass
+// around without locking and is converted to a FlowDTO for the frontend.
 type Snapshot struct {
 	ID ID
 
@@ -31,8 +33,15 @@ type Snapshot struct {
 
 	CreatedAt time.Time
 	LastSeen  time.Time
+
+	// Socket tuple of the sending app (see Flow.socketLocal and NewFlowEvent).
+	// Internal only; not part of FlowDTO.
+	SocketProtocol uint8
+	SocketLocal    Endpoint
+	SocketRemote   Endpoint
 }
 
+// ProtocolName returns a human-readable name for the L4 protocol (used in logs).
 func (s Snapshot) ProtocolName() string {
 	switch s.Protocol {
 	case ProtocolTCP:

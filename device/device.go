@@ -8,6 +8,7 @@ package device
 import (
 	"fmt"
 	"net"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
@@ -78,8 +79,12 @@ type Device struct {
 	indexTable    IndexTable
 	cookieChecker CookieChecker
 
-	pathPool   *pathcache.PathPool
-	translator *header_parsing.Translator
+	pathPool   atomic.Pointer[pathcache.PathPool]
+	translator atomic.Pointer[header_parsing.Translator]
+
+	// scionRetriever owns the standalone SCION connector behind pathPool.
+	// It is closed in Close() so a tunnel restart does not leak it.
+	scionRetriever *daemon.SciondRetriever
 
 	pool struct {
 		inboundElementsContainer  *WaitPool
@@ -105,7 +110,7 @@ type Device struct {
 	log          *Logger
 	scionLog     *scionlog.Logger
 	flowManager  *flow.Manager
-	pendingSCION *PendingSCIONQueue
+	pendingSCION atomic.Pointer[PendingSCIONQueue]
 
 	scionFlowMu     sync.RWMutex
 	scionFlowStates map[flow.ID]SCIONEgressState
@@ -113,7 +118,9 @@ type Device struct {
 	scmpInfoIndex   map[SCMPInfoKey]map[flow.ID]struct{}
 	flowOverrideMu  sync.RWMutex
 	flowOverrides   map[flow.ID]string
-	policyEngine    *pathpolicy.Engine
+
+	// flowEvents reports new flows to the Android side (see flow_events.go).
+	flowEvents flowEventState
 
 	// packetIDCounter is a monotonic counter for SCION packet correlation.
 	// It is assigned only to SCION-mapped egress packets accepted from TUN
@@ -323,6 +330,7 @@ func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger, scionConfig
 	device.closed = make(chan struct{})
 	device.log = logger
 	device.flowManager = flow.NewManager()
+	device.initFlowEvents()
 	device.net.bind = bind
 	device.tun.device = tunDevice
 
@@ -409,19 +417,19 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 
 	brAddr, err := loadBRAddrFromTopology(scionConfig.ConfigDir)
 	if err != nil {
-		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: could not load BR address from topology: %w", err)
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: could not load BR address from topology: %v", err)
 		return fmt.Errorf("SCION init failed: could not load BR address from topology: %w", err)
 	}
 
 	dispatchedPorts, err := loadDispatchedPortsFromTopology(scionConfig.ConfigDir)
 	if err != nil {
-		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: could not load dispatched_ports from topology: %w", err)
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: could not load dispatched_ports from topology: %v", err)
 		return fmt.Errorf("SCION init failed: could not load dispatched_ports from topology: %w", err)
 	}
 
 	retriever, err := daemon.NewSciondRetriever(scionConfig.ConfigDir, device.scionLog)
 	if err != nil {
-		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: %w", err)
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: %v", err)
 		return fmt.Errorf("SCION init failed: %w", err)
 	}
 
@@ -467,18 +475,16 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	defer device.ipcMutex.Unlock()
 
 	if device.isClosed() {
+		_ = retriever.Close()
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: device is closed")
 		return fmt.Errorf("SCION init failed: device is closed")
 	}
 
-	if device.translator != nil {
+	if device.scionTranslator() != nil {
+		_ = retriever.Close()
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: translator already initialized")
 		return fmt.Errorf("SCION init failed: translator already initialized")
 	}
-
-	device.pathPool = pathPool
-	device.pendingSCION = pendingSCION
-	pathPool.SetRefreshCallback(device.OnPathReady)
 
 	// Load path policy engine (optional).
 	// Try explicit SCION_POLICY_FILE first, then <configDir>/policy.json.
@@ -496,10 +502,31 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 		// Non-fatal: translator will use first-valid path selection.
 	} else if policyEngine != nil {
 		translator.SetPolicyEngine(policyEngine)
-		device.policyEngine = policyEngine
 	}
 
-	device.translator = translator
+	translator.SetPathOverrideResolver(func(pkt []byte, srcIA, dstIA addr.IA) string {
+		if device.flowManager == nil {
+			return ""
+		}
+		md, err := flow.ParsePacketMetadata(pkt)
+		if err != nil {
+			return ""
+		}
+		snap, ok := device.flowManager.GetByMetadata(md)
+		if !ok {
+			return ""
+		}
+		device.flowOverrideMu.RLock()
+		defer device.flowOverrideMu.RUnlock()
+		if device.flowOverrides == nil {
+			return ""
+		}
+		return device.flowOverrides[snap.ID]
+	})
+
+	device.scionRetriever = retriever
+	pathPool.SetRefreshCallback(device.OnPathReady)
+	device.publishSCIONRuntime(translator, pathPool, pendingSCION)
 
 	device.scionLog.Infof(scionlog.ComponentInit,
 		"SCION init success: configDir=%s localIA=%s brAddr=%s",
@@ -509,6 +536,30 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	)
 
 	return nil
+}
+
+// publishSCIONRuntime makes the SCION runtime objects visible to the packet
+// paths. The translator is published last, so a reader that sees it also
+// sees the path pool and the pending queue.
+func (device *Device) publishSCIONRuntime(tr *header_parsing.Translator, pp *pathcache.PathPool, pq *PendingSCIONQueue) {
+	device.pathPool.Store(pp)
+	device.pendingSCION.Store(pq)
+	device.translator.Store(tr)
+}
+
+// scionTranslator returns the published SCION translator or nil.
+func (device *Device) scionTranslator() *header_parsing.Translator {
+	return device.translator.Load()
+}
+
+// scionPathPool returns the published SCION path pool or nil.
+func (device *Device) scionPathPool() *pathcache.PathPool {
+	return device.pathPool.Load()
+}
+
+// scionPending returns the published pending SCION queue or nil.
+func (device *Device) scionPending() *PendingSCIONQueue {
+	return device.pendingSCION.Load()
 }
 
 // BatchSize returns the BatchSize for the device as a whole which is the max of
@@ -580,6 +631,13 @@ func (device *Device) Close() {
 	device.state.stopping.Wait()
 
 	device.rate.limiter.Close()
+
+	if device.scionRetriever != nil {
+		if err := device.scionRetriever.Close(); err != nil {
+			device.log.Verbosef("SCION connector close failed: %v", err)
+		}
+		device.scionRetriever = nil
+	}
 
 	device.log.Verbosef("Device closed")
 	close(device.closed)
@@ -767,7 +825,8 @@ func (device *Device) FlowSnapshots() []flow.Snapshot {
 // The current path matches the runtime's existing selection strategy (paths[0]).
 // Policy-based selection will be wired through currentPathIndex when Path Policy merges.
 func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
-	if device.flowManager == nil || device.pathPool == nil {
+	pathPool := device.scionPathPool()
+	if device.flowManager == nil || pathPool == nil {
 		return FlowPathsResult{Error: "tunnel_not_running"}
 	}
 
@@ -784,11 +843,11 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		return FlowPathsResult{FlowID: uint64(flowID), Error: "scion_state_unavailable"}
 	}
 
-	paths := device.pathPool.GetCached(state.SrcIA, state.DstIA)
+	paths := pathPool.GetCached(state.SrcIA, state.DstIA)
 	if paths == nil {
-		switch device.pathPool.GetStatus(state.SrcIA, state.DstIA) {
+		switch pathPool.GetStatus(state.SrcIA, state.DstIA) {
 		case pathcache.PathStatusPending:
-			device.pathPool.RefreshAsync(state.SrcIA, state.DstIA, "flow-tap")
+			pathPool.RefreshAsync(state.SrcIA, state.DstIA, "flow-tap")
 			return FlowPathsResult{FlowID: uint64(flowID), State: FlowPathsPending}
 		case pathcache.PathStatusError:
 			return FlowPathsResult{FlowID: uint64(flowID), State: FlowPathsError, Error: "path_lookup_failed"}
@@ -799,12 +858,41 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 
 	// Apply policy engine to filter and sort paths.
 	selectedPaths := paths
-	if device.policyEngine != nil {
+	var policyEngine *pathpolicy.Engine
+	if tr := device.scionTranslator(); tr != nil {
+		policyEngine = tr.PolicyEngine()
+	}
+
+	if policyEngine != nil {
 		info := buildPacketInfo(snap, state)
-		selectedPaths = device.policyEngine.SelectPaths(info, paths)
+		selectedPaths = policyEngine.SelectPaths(info, paths)
 		device.scionLog.Debugf(scionlog.ComponentPath,
 			"Policy applied for flow %d: paths=%d->%d",
 			flowID, len(paths), len(selectedPaths))
+	}
+
+	device.flowOverrideMu.RLock()
+	ofp, hasOverride := device.flowOverrides[flowID]
+	device.flowOverrideMu.RUnlock()
+
+	// If manual override is active, ensure the overridden path is present in selectedPaths
+	// so the user sees it selected and it is not falsely marked as stale if filtered by policy.
+	if hasOverride && ofp != "" {
+		found := false
+		for _, p := range selectedPaths {
+			if p.Fingerprint == ofp {
+				found = true
+				break
+			}
+		}
+		if !found {
+			for _, p := range paths {
+				if p.Fingerprint == ofp {
+					selectedPaths = append([]pathcache.CachedPath{p}, selectedPaths...)
+					break
+				}
+			}
+		}
 	}
 
 	currentIdx := device.currentPathIndex(flowID, selectedPaths)
@@ -816,7 +904,7 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 	var policyMode PolicyMode = PolicyNone
 	var policyName string
 	var policyFallback bool
-	if device.policyEngine != nil {
+	if policyEngine != nil {
 		policyMode = PolicyDefault
 	}
 
@@ -831,9 +919,6 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 
 	overrideState := OverrideInactive
 	var overrideFingerprint string
-	device.flowOverrideMu.RLock()
-	ofp, hasOverride := device.flowOverrides[flowID]
-	device.flowOverrideMu.RUnlock()
 	if hasOverride {
 		overrideFingerprint = ofp
 		overrideState = OverrideActive
@@ -917,6 +1002,87 @@ func (device *Device) ClearFlowPathOverride(flowID flow.ID) {
 	}
 }
 
+// ReloadPathPolicy reads a policy file from disk and delegates to
+// ReloadPathPolicyFromJSON to validate and atomically update the Translator's
+// policy engine at runtime. Passing an empty policyFilePath clears the policy engine.
+func (device *Device) ReloadPathPolicy(policyFilePath string) error {
+	if policyFilePath == "" {
+		return device.ReloadPathPolicyFromJSON(nil)
+	}
+	data, err := os.ReadFile(policyFilePath)
+	if err != nil {
+		return fmt.Errorf("read path policy file %s: %w", policyFilePath, err)
+	}
+	return device.ReloadPathPolicyFromJSON(data)
+}
+
+// ReloadPathPolicyFromJSON parses and validates raw scitra-policy.json bytes
+// and atomically updates the Translator's policy engine at runtime.
+// Passing an empty slice clears the policy engine (falls back to first-valid).
+func (device *Device) ReloadPathPolicyFromJSON(policyJSON []byte) error {
+	var newEngine *pathpolicy.Engine
+	if len(policyJSON) > 0 {
+		pf, err := pathpolicy.ParsePolicyFile(policyJSON)
+		if err != nil {
+			return fmt.Errorf("parse path policy JSON: %w", err)
+		}
+		eng, err := pathpolicy.NewEngine(pf)
+		if err != nil {
+			return fmt.Errorf("create path policy engine: %w", err)
+		}
+		newEngine = eng
+	}
+
+	device.ipcMutex.RLock()
+	defer device.ipcMutex.RUnlock()
+
+	if device.isClosed() {
+		return fmt.Errorf("device is closed")
+	}
+	tr := device.scionTranslator()
+	if tr == nil {
+		return fmt.Errorf("SCION translator not initialized")
+	}
+
+	tr.SetPolicyEngine(newEngine)
+	device.scionLog.Infof(scionlog.ComponentInit, "[PATHPOLICY] dynamically reloaded policy engine (enabled=%v)", newEngine != nil)
+	return nil
+}
+
+// RefreshActivePaths triggers an immediate control-plane refresh for all
+// known/active SCION IA pairs in the PathPool.
+func (device *Device) RefreshActivePaths() error {
+	device.ipcMutex.RLock()
+	if device.isClosed() {
+		device.ipcMutex.RUnlock()
+		return fmt.Errorf("device is closed")
+	}
+	pathPool := device.scionPathPool()
+	device.ipcMutex.RUnlock()
+
+	if pathPool == nil {
+		return fmt.Errorf("SCION pathPool not initialized")
+	}
+
+	// Ensure all active flows in scionFlowStates are registered in PathPool
+	// and trigger non-blocking control-plane refreshes for all known IA pairs.
+	device.scionFlowMu.RLock()
+	states := make([]SCIONEgressState, 0, len(device.scionFlowStates))
+	for _, st := range device.scionFlowStates {
+		states = append(states, st)
+	}
+	device.scionFlowMu.RUnlock()
+
+	for _, st := range states {
+		if st.SrcIA != 0 && st.DstIA != 0 && st.SrcIA != st.DstIA {
+			pathPool.RefreshAsync(st.SrcIA, st.DstIA, "manual-frontend-refresh")
+		}
+	}
+
+	pathPool.RefreshKnownPairs("manual-frontend-refresh")
+	return nil
+}
+
 // currentPathIndex returns the index of the current path within the given slice.
 // When a manual override is active and the override fingerprint matches a known
 // path, that path's index is returned. If the override fingerprint is not found
@@ -940,6 +1106,9 @@ func (device *Device) currentPathIndex(flowID flow.ID, paths []pathcache.CachedP
 	return 0
 }
 
+// pathToDTO converts a cached SCION path into the FlowPathDTO shown in the UI
+// (fingerprint, next hop, expiry, MTU, interfaces and optional metadata such as
+// latency, bandwidth and geo information).
 func pathToDTO(p pathcache.CachedPath) FlowPathDTO {
 	dto := FlowPathDTO{
 		Fingerprint: p.Fingerprint,
