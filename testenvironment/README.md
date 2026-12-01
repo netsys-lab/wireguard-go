@@ -1,360 +1,249 @@
 # SCION / WireGuard / Scitra Test Environment
 
-This directory provides a local, reproducible sandbox to build, deploy, and verify our extended `wireguard-go` implementation and its translation layer.
+A local SCION network on one Linux machine to test and measure the SCION-IP translator in `wireguard-go` without a phone and
+without access to a real SCION network. It is used for
 
-Instead of running invasive system-wide installation scripts, this setup relies on isolated Linux network namespaces (`ip netns`) and assumes standard build tools are already present on your host.
+- **integration tests** – does translation work end to end?
+- **benchmarks** – how fast is it compared to plain IP and to the reference implementation Scitra-TUN?
+- **CI** – the same checks run on GitHub for pushes and pull requests.
+
+Everything runs in Linux network namespaces (`ip netns`); nothing is installed system-wide by the scripts.
 
 ---
 
-## Prerequisites
+## 1. Overview
 
-Ensure the following tools and repositories are configured on your Linux system (Ubuntu/Debian recommended) before starting the test environment.
+```mermaid
+flowchart LR
+  subgraph C["Client namespace (plays the phone)"]
+    C1["app traffic to fc00::/8"] --> C2["our wireguard-go<br/>(translator, wg-client)"]
+  end
+  subgraph S["Server namespace (plays the access AS)"]
+    S1["wg-server"]
+    S2["SCION border routers, control services,<br/>daemons (3 ISDs, ring topology)"]
+    S3["bootstrap server 10.0.0.1:8042"]
+    S4["reference Scitra-TUN"]
+  end
+  subgraph T["ScitraServer namespace (plays the destination)"]
+    T1["target Scitra-TUN"] --> T2["website :8000, iperf3"]
+    T3["plain website 10.30.34.100:8080"]
+  end
+  C2 -- WireGuard --> S1
+  S1 --> S2
+  S2 -- SCION --> T1
+  C2 -. "topology and TRCs" .-> S3
+  S4 --> S2
+```
 
-### 1. Standard Host Packages
-Install standard networking and build utilities:
+- **Topology:** `../topology/scion-ring-3isd.topo`; source AS `1-64512`, destination AS `3-64534`.
+- **System under test:** our `wireguard-go` in `Client`. It is started last, after everything else has been verified.
+- **Reference:** a second Scitra-TUN in `Server` proves that the SCION path works without our code.
+
+## 2. Prerequisites
+
+Linux (Ubuntu/Debian), root via `sudo`.
+
+**Packages** (the pre-flight check in `00-dependencies.sh` tests for exactly these tools):
+
 ```bash
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl git iproute2 iputils-ping wireguard-tools socat xxd jq python3 python3-pip python3-yaml supervisor procps tar gzip tcpdump netcat-openbsd
+sudo apt-get install -y ca-certificates git curl iproute2 iputils-ping procps wireguard-tools \
+    socat jq xxd tcpdump netcat-openbsd iperf3 supervisor python3 python3-pip python3-yaml
 ```
 
-### 2. Go Toolchain (>= 1.24)
-The test environment requires Go 1.24 or newer to compile `wireguard-go`.
-```bash
-# E.g., install via snap or download from go.dev
-sudo snap install go --classic
-```
+**Go:** the version required by the `go` line in `../go.mod`.
 
-### 3. SCION Source Checkout
-The test topology relies on SCION's local generator (`topogen.py`). You must clone SCION and build the required binaries:
+**SCION source checkout** at the version pinned in `../go.mod` (the CI does the same):
+
 ```bash
 git clone https://github.com/scionproto/scion.git
 cd scion
-# Build required binaries
+git checkout "$(awk '$1=="github.com/scionproto/scion"{print $2}' ../wireguard-go/go.mod | sed 's/.*-//')"
 go build -o bin/ ./router/... ./control/... ./dispatcher/... ./daemon/... ./scion/... ./scion-pki/...
-# Prepare Python dependencies for topogen.py
 python3 -m pip install --break-system-packages -r tools/env/pip3/requirements.txt
-# Create symlinks expected by scion.sh
 ln -sf ../tools/topogen.py bin/topogen
-ln -sf $(which supervisord) bin/supervisord
-ln -sf $(which supervisorctl) bin/supervisorctl
+ln -sf "$(which supervisord)" bin/supervisord
+ln -sf "$(which supervisorctl)" bin/supervisorctl
 ```
-When running the setup, provide the path to this checkout via the `SCION_DIR` environment variable.
 
-### 4. Scitra-TUN Translation Layer
-Install the Scitra-TUN components required for the reference target side:
+Pass the checkout with `SCION_DIR=/path/to/scion`. Default: a `scion` directory next to this repository.
+
+**Scitra-TUN** (reference translator):
+
 ```bash
-# Add the custom APT repository for Scitra
 sudo curl -fsSL https://lcschulz.de/scion/gpg/scion-lcschulz -o /usr/share/keyrings/scion-lcschulz.gpg
-echo "deb [arch=amd64 signed-by=/usr/share/keyrings/scion-lcschulz.gpg] https://lcschulz.de/scion/apt $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/scion-lcschulz.list
-
-# Install packages
+echo "deb [arch=amd64 signed-by=/usr/share/keyrings/scion-lcschulz.gpg] https://lcschulz.de/scion/apt $(lsb_release -cs) main" \
+  | sudo tee /etc/apt/sources.list.d/scion-lcschulz.list
 sudo apt-get update
-sudo apt-get install -y scitra-tun scion2ip   # scion2ip was part of scion++-tools before
+sudo apt-get install -y scitra-tun scion2ip
 ```
 
----
+`scion2ip` used to be part of the package `scion++-tools`; remove that package first if it is still installed. If `apt-get
+update` reports `NO_PUBKEY` for this repository, download the key again (first command above); it was renewed in November 2026.
+Scitra-TUN 0.2 and later need named options (`--interface`, `--address`); the scripts use them and also work with 0.0.4.
 
-## Quickstart
-
-Once all prerequisites are met, run the setup script. Be sure to provide the `SCION_DIR` path!
+## 3. Start and stop
 
 ```bash
 cd testenvironment
-chmod +x testenvironment.bash
-
-# Export your SCION directory path or provide it inline
-sudo SCION_DIR=/path/to/your/scion ./testenvironment.bash
+sudo SCION_DIR=/path/to/scion ./testenvironment.bash up      # build and start everything (about 2 minutes)
+sudo ./testenvironment.bash status
+sudo ./testenvironment.bash down                             # stop, keep build caches and logs
+sudo ./testenvironment.bash clean                            # down + remove generated topology and runtime state
 ```
 
-The normal startup builds and verifies the complete infrastructure **without sending a SCION-mapped IPv6 request through our custom translator**.
+| Option | Effect |
+|---|---|
+| `LOG_LEVEL=error\|verbose\|debug` | log level of our client (default `verbose`; use `error` for benchmarks) |
+| `up --scitra-client` | runs the official Scitra-TUN in `Client` instead of our translator (fair baseline for benchmarks) |
+| `SCION_PATH_READY_TIMEOUT`, `SCION_PATH_READY_INTERVAL` | how long to wait for SCION paths at start-up (default 180 s, every 5 s) |
+| `WG_PPROF_ADDR=127.0.0.1:6060` | starts a pprof endpoint in our client (needed for `run_benchmarks.sh --profile`) |
 
-### Official Scitra client baseline
-
-To replace the custom `wg-client` translator with an official Scitra-TUN client in the `Client` namespace, run:
-
-```bash
-sudo SCION_DIR=/path/to/your/scion ./testenvironment.bash --scitra-client
-```
-
-This keeps `wg-server` and the SCION services running in `Server`, but does not start `wg-client`. The client-side Scitra-TUN uses `veth-client` to reach the source daemon and border routers across the existing `Client`-to-`Server` veth link. The usual target Scitra-TUN remains in `ScitraServer`; the source reference Scitra that normally runs in `Server` is skipped so the baseline has only the target and the client Scitra instances.
-
-The mode records itself in `.runtime/state/client-mode`, makes `test` run the client-side Scitra request, and changes the Client result label in `run_benchmarks.sh`. Run `sudo ./testenvironment.bash down` before switching back to the default custom-translator mode.
-
-## Startup order
-
-```text
-0  Dependencies / Pre-flight check
-   └─ Fails fast if any prerequisite from above is missing
-
-1  Create namespaces + veth links
-   ├─ Client
-   ├─ Server
-   └─ ScitraServer
-
-2  Generate SCION topology
-   └─ creates gen/ files needed by SCION and the bootstrap service
-
-3  Refresh wireguard-go build + keys
-   ├─ first check wireguard-go/wireguard-go in the project root
-   ├─ if present: report it and refresh it with go build
-   └─ persistent Go cache means unchanged packages are reused
-
-4  Patch generated SCION addresses
-   ├─ source BRs -> addresses that will exist on wg-server
-   ├─ source daemon -> reachable Server address
-   ├─ target BRs -> Server <-> ScitraServer veth addresses
-   └─ target daemon -> 10.30.34.254:30255
-
-5  Start VANILLA wg-server only
-   ├─ create wg-server
-   ├─ assign 10.0.0.1
-   └─ assign all patched source-BR aliases to wg-server
-
-6  Start SCION infrastructure
-   ├─ clean stale supervisor state
-   ├─ start BRs / control services / daemons
-   ├─ require supervisor services RUNNING
-   ├─ require source daemon listening
-   ├─ require target daemon listening
-   └─ WAIT FOR SCION PATH CONVERGENCE
-      ├─ poll every 5 seconds
-      ├─ allow up to 180 seconds total
-      ├─ require control-plane path 3-64534 -> 1-64512
-      ├─ require control-plane path 1-64512 -> 3-64534
-      ├─ require alive path in both directions
-      └─ require two consecutive alive confirmations before continuing
-
-7  Start bootstrap server
-   ├─ generated topology already exists
-   └─ binds to 10.0.0.1:8042 on wg-server
-
-8  Start and verify TARGET Scitra-TUN in ScitraServer
-   ├─ plain IPv4 website 10.30.34.100:8080
-   ├─ target daemon reachable
-   ├─ bidirectional SCION paths already proven READY in step 6
-   ├─ scitra-tun process alive
-   ├─ TUN interface "scion" exists + UP
-   ├─ expected mapped IPv6 exists
-   ├─ fc00::/8 route exists
-   ├─ SCION website bound to mapped IPv6:8000
-   └─ native SCION ping succeeds
-
-   Then start a SECOND official/reference Scitra-TUN in Server:
-
-      official source Scitra
-              ↓
-            SCION
-              ↓
-      official target Scitra
-              ↓
-        HTTP website :8000
-              ↓
-          return path
-
-   This reference request must succeed BEFORE our custom wg-client exists.
-   The source-side reference Scitra remains running afterwards so the known-good
-   path can be used during side-by-side packet debugging.
-
-9  Start our custom wg-client LAST
-   ├─ configure WireGuard peer
-   ├─ ordinary IPv4 ping to 10.0.0.1 must work
-   ├─ real WireGuard handshake must exist
-   ├─ bootstrap /topology must be reachable through the WG tunnel
-   └─ NO request to fc00::/8 is sent
-
-SETUP READY
-```
-
-The actual system under test is deliberately not called during startup:
-
-```text
-Client IPv6
-  -> OUR translator
-  -> WireGuard
-  -> SCION
-  -> target Scitra-TUN
-  -> SCION website
-```
-
-Run that only with:
-
-```bash
-sudo ./testenvironment.bash test
-```
-
-
-## Reach the SCION website
-
-Get the target mapped IPv6:
+`up` prints a summary at the end. A manual check:
 
 ```bash
 TARGET="$(cat .runtime/state/website-ip.txt)"
+sudo ip netns exec Client curl -g -6 "http://[$TARGET]:8000/"   # through our translator
+sudo ip netns exec Server curl -g -6 "http://[$TARGET]:8000/"   # through the reference Scitra-TUN
 ```
 
-Known-good path using the source/reference Scitra-TUN:
+## 4. Integration tests
 
 ```bash
-sudo ip netns exec Server \
-  curl -g -6 -v "http://[$TARGET]:8000/"
+sudo ../integration-tests/run_all.sh
 ```
 
-Actual custom-translator path:
+`run_all.sh` (re)starts the environment itself with `testenvironment.bash up` and then runs every script in
+`../integration-tests/tests/`:
+
+| Test | Checks |
+|---|---|
+| `01_ping.sh` | ICMPv6 echo to the SCION destination (translated to SCMP and back) |
+| `02_tcp_http.sh` | HTTP request over TCP |
+| `03_tcp_throughput.sh` | iperf3 TCP transfer (temporarily MTU 1500, so path MTU discovery is exercised) |
+| `04_udp_echo.sh` | UDP request/response |
+| `05_mtu_fragmentation.sh` | an oversized ping (1450 bytes) must be answered with ICMPv6 Packet Too Big (MTU 1280) |
+| `06_concurrent_streams.sh` | 8 parallel iperf3 TCP streams |
+| `07_failover.sh` | ping continues while border router `br1-64512-1` is stopped (it does not yet check that the active path was the one stopped) |
+
+Expected result: `Results: 7 passed, 0 failed.`
+
+## 5. Benchmarks
+
+### Run
 
 ```bash
-sudo ip netns exec Client \
-  curl -g -6 -v "http://[$TARGET]:8000/"
+sudo LOG_LEVEL=error SCION_DIR=/path/to/scion ./testenvironment.bash up   # low log level, otherwise logging is measured
+./run_benchmarks.sh --out ../bench-runs/<name>                             # about 10 minutes
+./run_go_benchmarks.sh --out ../bench-runs/<name>                          # Go micro-benchmarks, no environment needed
 ```
 
-The first command should remain usable for the entire lifetime of the environment and acts as the reference baseline.
+Do **not** run `run_all.sh` between `up` and the benchmark: it restarts the environment with the default log level.
 
-## Packet debugging
+Without `--out`, results go to `.runtime/bench/<date>-<time>-<commit>/`. `--profile` additionally records a CPU and allocation
+profile of our client (start the environment with `WG_PPROF_ADDR=127.0.0.1:6060`); view it with
+`go tool pprof -top <dir>/cpu.prof`.
 
-See [`DEBUGGING.md`](DEBUGGING.md) for the full side-by-side debugging plan, including:
+### What a run directory contains
 
-- which namespace/interface to capture in Wireshark/tcpdump;
-- reference Scitra capture commands;
-- custom translator/WireGuard capture commands;
-- target Scitra health commands;
-- the stage-by-stage failure-localization flow.
+| File | Content |
+|---|---|
+| `meta.txt` | commit, branch, uncommitted changes, Go, SCION and Scitra-TUN versions, log level, client mode, CPU, cores, governor, virtualisation, kernel |
+| `benchmarks.txt` | the console output, unchanged |
+| `latency.tsv`, `bulk.tsv`, `load.tsv`, `iperf.tsv` | one line per single measurement |
+| `iperf-<target>-<mode>-<run>.json` | iperf3 output, unchanged |
+| `summary.tsv` | per metric and target: median, min, max, number of measurements, successful ones |
+| `go-bench.txt` | output of `go test -bench`, unchanged (from `run_go_benchmarks.sh`) |
 
-## SCION path convergence
+Targets: `plain` (plain IPv4, no SCION), `scitra` (reference Scitra-TUN in `Server`), `client` (our translator, or Scitra-TUN
+with `--scitra-client`).
 
-A freshly started multi-AS topology may report `no path found` for a while even though all supervisor services and daemons are already running. The setup therefore does not fail on the first lookup anymore.
+### Measurements
 
-Default readiness policy:
+| Metric | How | Better |
+|---|---|---|
+| `latency_connect_ms`, `latency_ttfb_ms`, `latency_total_ms` | 30 HTTP requests, each a new connection (includes flow set-up and path lookup), after one warm-up request | lower |
+| `bulk_mbps` | three 50 MB HTTP downloads | higher |
+| `load_rps` | 200 requests, 10 in parallel | higher |
+| `iperf_tcp_up_mbps`, `iperf_tcp_down_mbps` | iperf3 TCP, 3 × 10 s per direction | higher |
+| `iperf_udp_mbps` | iperf3 UDP, one run – diagnostic only, also loses packets on plain IP | – |
 
-```text
-poll interval:         5 seconds
-maximum wait:          180 seconds
-query timeout:         8 seconds per showpaths command
-stable confirmations:  2 consecutive rounds
-```
+Go micro-benchmarks (`go-bench.txt`): `BenchmarkTranslateEgress…`/`BenchmarkTranslateIngress…` (our translator without the
+environment), plus the upstream WireGuard benchmarks in `device/` and the flow manager in `flow/`.
 
-The setup first waits for control-plane paths (`showpaths --refresh --no-probe`) in both directions and then requires probed `Status: alive` paths in both directions twice in a row. It continues immediately once this condition is met; it does not always sleep for the full three minutes.
-
-Override examples:
+### Compare
 
 ```bash
-sudo SCION_PATH_READY_TIMEOUT=240 ./testenvironment.bash
-sudo SCION_PATH_READY_INTERVAL=10 ./testenvironment.bash
+./compare_benchmarks.sh ../bench-runs/<old> ../bench-runs/<new>
+./bench_history.sh ../bench-runs/<new> ../bench-runs/HISTORY.tsv   # one line per commit
 ```
 
-Detailed attempts are written to:
+`compare_benchmarks.sh` prints old and new median, the change in percent and both ranges per metric. `within noise` means the
+min–max ranges overlap; otherwise `better` or `worse`. It warns if log level, client mode, SCION version or CPU differ, and runs
+`benchstat` on the Go results if it is installed (`go install golang.org/x/perf/cmd/benchstat@latest`).
 
-```text
-.runtime/logs/scion-path-target-to-source.log
-.runtime/logs/scion-path-source-to-target.log
-```
+### Reading the numbers
 
-## Why the second Scitra-TUN stays running
+- Reliable: allocations per operation (`allocs/op`, `B/op`) of the Go benchmarks; how many requests succeeded.
+- Rough: milliseconds and Mbit/s of the environment. All components share one machine; compare only runs with the same
+  `meta.txt` values (log level, client mode, SCION version, machine).
+- The SCION path itself limits throughput (the reference Scitra-TUN reaches about the same order as our translator); improvements
+  in the translator show up more clearly in the Go benchmarks than in Mbit/s.
+- The fair comparison with Scitra-TUN is `up --scitra-client`: both then start in `Client`. Otherwise our translator additionally
+  goes through WireGuard.
+- Not meaningful: nanoseconds per operation on a busy or virtual machine; UDP loss.
 
-The target Scitra-TUN remains running in `ScitraServer` because it is the server-side translator under test infrastructure.
+## 6. CI
 
-The second source-side Scitra-TUN is a **known-good reference client**. It runs in the `Server` namespace, proves that official Scitra can reach the target Scitra website through the SCION topology and receive the response, and then remains running until the environment is stopped.
+`.github/workflows/ci.yml` runs on pushes and pull requests to `develop`, `integration` and `feature/manual-path-override`:
 
-It does not interfere with the custom client because the custom client runs in the separate `Client` namespace. Keeping the reference Scitra alive makes it possible to compare a known-good official-Scitra packet path with the custom translator at any time.
+- **Unit tests:** `gofmt`, `go vet`, `go test -race ./...`.
+- **Integration tests:** builds SCION at the version from `go.mod`, installs Scitra-TUN, starts this environment and runs
+  `run_all.sh`; logs and a packet capture are uploaded on failure.
 
-## Target ScitraServer interfaces
+Benchmarks do **not** run in CI (shared runners give no stable numbers). Run them locally and paste the output of
+`compare_benchmarks.sh` into the pull request.
 
-Before Scitra starts:
+## 7. Troubleshooting
 
-```text
-ScitraServer
-├─ lo
-└─ veth-scitra   10.30.34.100/24
-```
+**Logs** in `.runtime/logs/`: `wg-client.log` (our translator), `wg-server.log`, `scion-start.log`, `bootstrap.log`,
+`scitra-tun.log`, `reference-source-scitra.log`, `scion-path-*.log` (path readiness), `wireguard-build.log`.
 
-`veth-scitra` is the public/SCION-underlay side. Scitra-TUN creates the application-side TUN itself:
-
-```text
-ScitraServer
-├─ lo
-├─ veth-scitra   10.30.34.100/24
-└─ scion         <SCION-mapped IPv6>
-                  └─ fc00::/8 route
-```
-
-Target Scitra is only considered READY when the process, TUN, mapped IPv6, route and SCION connectivity checks all succeed.
-
-## wireguard-go project-root build
-
-The setup explicitly checks:
-
-```text
-<project-root>/wireguard-go
-```
-
-If the binary already exists:
-
-```text
-[OK] Existing wireguard-go binary found in project root: .../wireguard-go
-[INFO] Refreshing it with 'go build' ...
-```
-
-It does **not** blindly trust the old binary. `go build` is executed again so it matches the current source, but the persistent caches in:
-
-```text
-testenvironment/.deps/go-build-cache
-testenvironment/.deps/go-mod-cache
-```
-
-are reused. Therefore unchanged Go packages are not rebuilt from scratch.
-
-## Websites
-
-Plain infrastructure health endpoint:
-
-```text
-http://10.30.34.100:8080/
-```
-
-SCION endpoint:
-
-```text
-3-64534,10.30.34.100
- -> scion2ip
- -> mapped IPv6
- -> TCP/8000
-```
-
-## Commands
+**Packet captures:**
 
 ```bash
-sudo ./testenvironment.bash
-sudo ./testenvironment.bash status
-sudo ./testenvironment.bash test
-sudo ./testenvironment.bash down
-sudo ./testenvironment.bash clean
+sudo ip netns exec Client tcpdump -ni wg-client -w client.pcap        # IPv6 from the app side
+sudo ip netns exec Server tcpdump -ni any udp -w server.pcap          # SCION underlay
+sudo ip netns exec ScitraServer tcpdump -ni any -w target.pcap
 ```
 
-## Important logs
+**No SCION paths after start-up:** a fresh topology needs time; `up` waits until paths are alive in both directions twice in a
+row (up to 180 s). Increase `SCION_PATH_READY_TIMEOUT` on slow machines.
+
+## 8. Internals
+
+### Start-up order
 
 ```text
-.runtime/logs/
-├── wireguard-build.log
-├── wg-server.log
-├── wg-client.log
-├── scion-start.log
-├── bootstrap.log
-├── plain-website.log
-├── scion-website.log
-├── scitra-tun.log
-├── scion-path-target-to-source.log
-├── scion-path-source-to-target.log
-├── scion-reference-ping.log
-├── reference-source-scitra.log
-├── reference-scion-http.html
-├── reference-scion-http.stderr
-└── curl-e2e.stderr
+0  dependency check
+1  namespaces Client, Server, ScitraServer and veth links
+2  SCION topology generation (gen/)
+3  build wireguard-go in the project root (persistent caches in .deps/), keys
+4  patch generated SCION addresses (source BRs on wg-server, daemons, target BRs, source control service on 10.0.0.6)
+5  start a plain WireGuard server (wg-server, 10.0.0.1)
+6  start SCION and wait for path convergence in both directions
+7  start the bootstrap server on 10.0.0.1:8042
+8  start the target Scitra-TUN and verify the reference path
+9  start our wg-client last (WireGuard handshake and bootstrap reachable; no fc00::/8 request is sent)
 ```
 
-## Source Control Service across namespaces
+### Why the reference Scitra-TUN keeps running
 
-For the source AS, the generated non-Docker topology normally advertises its
-Control/Discovery Service on a loopback address such as `127.0.0.44:31000`.
-That address cannot be used by the translator in the separate `Client`
-namespace. During step 4 the testenvironment therefore patches the advertised
-source Control/Discovery Service to `10.0.0.6:<generated-port>`, updates the
-SCION dispatcher service map, and step 5 places `10.0.0.6/32` on `wg-server`.
-Startup verifies both that SCION binds the patched endpoint and that `Client`
-can reach it through WireGuard before declaring the custom client ready.
+It proves the SCION path to the destination works without our code and stays available for side-by-side comparison. It runs in
+`Server` and does not interfere with our client in `Client`.
+
+### Source control service across namespaces
+
+The generated topology advertises the source control service on a loopback address that the `Client` namespace cannot reach.
+Step 4 moves it to `10.0.0.6:<port>`, which step 5 places on `wg-server`; start-up verifies that `Client` reaches it through
+WireGuard.
