@@ -22,11 +22,9 @@ make
 ### Start the client with SCION enabled:
 Export the required SCION configuration paths and enable the extension before running wireguard-go.
 ```bash
-export WG_I_PREFER_BUGGY_USERSPACE_TO_POLISHED_KMOD=1
 export SCION_ENABLED=true
 export SCION_CONFIG_DIR="/path/to/scion/etc"
 export SCION_BOOTSTRAP_URL="http://<bootstrap-ip>:<port>"
-export SCION_UNDERLAY_PORT="30041"
 # export SCION_POLICY_FILE="/path/to/policy" # Optional
 export LOG_LEVEL="debug"
 
