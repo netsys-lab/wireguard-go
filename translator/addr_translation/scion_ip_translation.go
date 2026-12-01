@@ -115,7 +115,7 @@ func validateSubnetBits(subnetBits uint) error {
 
 func checkLocalPrefixSubnet(localPrefix, subnet uint64, subnetBits uint) error {
 	if err := validateSubnetBits(subnetBits); err != nil {
-		return err
+		return fmt.Errorf("validate subnet bits: %w", err)
 	}
 
 	localPrefixBits := 24 - subnetBits
@@ -242,7 +242,7 @@ func parseInterface(raw string, localPrefix, subnet uint64) (uint64, bool, error
 // Input format: ISD-ASN Local-Prefix Subnet Interface.
 func S2IP(isdASN, localPrefixRaw, subnetRaw, interfaceRaw string, subnetBits uint) (net.IP, error) {
 	if err := validateSubnetBits(subnetBits); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validate subnet bits: %w", err)
 	}
 
 	parts := strings.Split(isdASN, "-")
@@ -257,7 +257,7 @@ func S2IP(isdASN, localPrefixRaw, subnetRaw, interfaceRaw string, subnetBits uin
 
 	asn, err := ParseASN(parts[1])
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse ASN %q: %w", parts[1], err)
 	}
 
 	localPrefix, err := parseHex(localPrefixRaw, 24-subnetBits)
@@ -272,7 +272,7 @@ func S2IP(isdASN, localPrefixRaw, subnetRaw, interfaceRaw string, subnetBits uin
 
 	iface64, _, err := parseInterface(interfaceRaw, localPrefix, subnet)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse interface: %w", err)
 	}
 
 	return MapToIPv6(uint16(isd64), asn, uint32(localPrefix), uint32(subnet), iface64, subnetBits)
@@ -287,12 +287,12 @@ func MapToIPv6(isd uint16, asn ASN, localPrefix, subnet uint32, iface64 uint64, 
 	}
 
 	if err := checkLocalPrefixSubnet(uint64(localPrefix), uint64(subnet), subnetBits); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("check local prefix and subnet: %w", err)
 	}
 
 	encodedASN, err := encodeASN(asn)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("encode ASN: %w", err)
 	}
 
 	hi := (uint64(SCIONPrefixFirstByte) << 56) |
@@ -322,7 +322,7 @@ func ScionToIP(isd int, asn ASN, localPrefix, subnet uint64, iface net.IP, subne
 
 	sb := uint(subnetBits)
 	if err := checkLocalPrefixSubnet(localPrefix, subnet, sb); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("check local prefix and subnet: %w", err)
 	}
 
 	var iface64 uint64
@@ -437,7 +437,7 @@ func IPToScion(ip net.IP, subnetBits int) (
 func IP2S(ip net.IP, subnetBits uint) (string, error) {
 	isd, asnVal, localPrefix, subnet, iface, hostIsIPv4, err := UnmapIPv6(ip, subnetBits)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("unmap IPv6 address: %w", err)
 	}
 
 	var ifaceStr string

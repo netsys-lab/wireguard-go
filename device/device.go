@@ -501,7 +501,8 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	})
 	policyEngine, err := pathpolicy.LoadEngineFromPaths(policyPaths...)
 	if err != nil {
-		device.scionLog.Errorf(scionlog.ComponentInit, "SCION path policy load failed: %v", err)
+		device.scionLog.Warnf(scionlog.ComponentInit,
+			"SCION path policy load failed, continuing with first-valid path selection: %v", err)
 		// Non-fatal: translator will use first-valid path selection.
 	} else if policyEngine != nil {
 		translator.SetPolicyEngine(policyEngine)

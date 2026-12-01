@@ -1552,7 +1552,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			inner := &layers.UDP{SrcPort: layers.UDPPort(remotePort), DstPort: layers.UDPPort(localPort)}
 			inner.SetNetworkLayerForChecksum(ip4)
 			if err := gopacket.SerializeLayers(buf, opts, ip4, inner, gopacket.Payload(l4Payload)); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("serialize inner IPv4 UDP packet: %w", err)
 			}
 			_ = l
 			return buf.Bytes(), nil
@@ -1561,7 +1561,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			inner := &layers.TCP{SrcPort: layers.TCPPort(remotePort), DstPort: layers.TCPPort(localPort), Seq: tcp.Seq, Ack: tcp.Ack, SYN: tcp.SYN, ACK: tcp.ACK, FIN: tcp.FIN, RST: tcp.RST, PSH: tcp.PSH, URG: tcp.URG, ECE: tcp.ECE, CWR: tcp.CWR, NS: tcp.NS, Window: tcp.Window, Options: tcp.Options}
 			inner.SetNetworkLayerForChecksum(ip4)
 			if err := gopacket.SerializeLayers(buf, opts, ip4, inner, gopacket.Payload(l4Payload)); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("serialize inner IPv4 TCP packet: %w", err)
 			}
 			return buf.Bytes(), nil
 		}
@@ -1573,7 +1573,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			innerUDP := &layers.UDP{SrcPort: layers.UDPPort(remotePort), DstPort: layers.UDPPort(localPort)}
 			innerUDP.SetNetworkLayerForChecksum(ip6)
 			if err := gopacket.SerializeLayers(buf, opts, ip6, innerUDP, gopacket.Payload(l4Payload)); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("serialize inner IPv6 UDP packet: %w", err)
 			}
 			return buf.Bytes(), nil
 		case *layers.TCP:
@@ -1588,7 +1588,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			}
 			innerTCP.SetNetworkLayerForChecksum(ip6)
 			if err := gopacket.SerializeLayers(buf, opts, ip6, innerTCP, gopacket.Payload(l4Payload)); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("serialize inner IPv6 TCP packet: %w", err)
 			}
 			return buf.Bytes(), nil
 		}

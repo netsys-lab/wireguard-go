@@ -32,7 +32,7 @@ func NewEngine(pf *PolicyFile) (*Engine, error) {
 func LoadEngine(path string) (*Engine, error) {
 	pf, err := LoadPolicyFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load policy engine: %w", err)
 	}
 	return NewEngine(pf)
 }

@@ -48,7 +48,7 @@ func (device *Device) SCIONInfoJSON() (string, error) {
 
 	raw, err := json.Marshal(info)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("marshal SCION info: %w", err)
 	}
 
 	return string(raw), nil

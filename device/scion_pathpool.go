@@ -2,6 +2,7 @@ package device
 
 import (
 	"encoding/json"
+	"fmt"
 
 	pathcache "golang.zx2c4.com/wireguard/translator/pathpool"
 )
@@ -26,7 +27,7 @@ func (device *Device) SCIONPathSnapshotJSON() (string, error) {
 
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("marshal path pool snapshot: %w", err)
 	}
 
 	return string(raw), nil

@@ -67,7 +67,7 @@ func ReadPacket(pkt []byte, IsIPv6 bool) (out []byte, err error) {
 		opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
 		err = gopacket.SerializeLayers(buf, opts, ip6, udp, gopacket.Payload(newPayload))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("serialize IPv6 UDP packet: %w", err)
 		}
 
 		out = buf.Bytes()
@@ -98,7 +98,7 @@ func ReadPacket(pkt []byte, IsIPv6 bool) (out []byte, err error) {
 		opts := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
 		err = gopacket.SerializeLayers(buf, opts, ip4, udp, gopacket.Payload(newPayload))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("serialize IPv4 UDP packet: %w", err)
 		}
 
 		out = buf.Bytes()

@@ -504,3 +504,21 @@ func TestLogEffectiveConfigAlwaysEmitted(t *testing.T) {
 		t.Errorf("config line %q still contains dump flags", line)
 	}
 }
+
+func TestWarnIgnoresComponentFilter(t *testing.T) {
+	l, verbose, _ := captureLogger()
+	l.SetConfig(LogConfig{Level: LogInfo, Components: make(map[Component]struct{})})
+	l.Warnf(ComponentInit, "warn without components")
+	if len(*verbose) != 1 {
+		t.Errorf("want 1 warning without components, got %d", len(*verbose))
+	}
+}
+
+func TestWarnRespectsLevel(t *testing.T) {
+	l, verbose, _ := captureLogger()
+	l.SetConfig(LogConfig{Level: LogError})
+	l.Warnf(ComponentInit, "should not appear")
+	if len(*verbose) != 0 {
+		t.Errorf("warning should be suppressed at error level, got %d messages", len(*verbose))
+	}
+}

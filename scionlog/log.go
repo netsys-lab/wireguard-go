@@ -122,10 +122,12 @@ func (l *Logger) Infof(comp Component, format string, args ...any) {
 	}
 }
 
-// Warnf logs recoverable problems. Note: it uses verbosef, so on Android it
-// appears with logcat priority DEBUG, not WARN.
+// Warnf logs recoverable problems. It uses verbosef, so on Android it appears
+// with logcat priority DEBUG, not WARN. Warnings ignore the component filter so
+// that they also appear when no component is enabled (release); only the level
+// threshold applies.
 func (l *Logger) Warnf(comp Component, format string, args ...any) {
-	if l.shouldLog(LogWarn, comp) {
+	if l.config.Load().Level <= LogWarn {
 		l.verbosef(format, args...)
 	}
 }

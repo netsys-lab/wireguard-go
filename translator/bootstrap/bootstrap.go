@@ -109,11 +109,11 @@ func BootstrapFetch(ctx context.Context, baseURL, configDir string) error {
 func httpGet(ctx context.Context, client *http.Client, url string, wantContentType string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("build request for %s: %w", url, err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("GET %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 
@@ -141,7 +141,7 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	tmp := filepath.Join(dir, "."+base+".tmp")
 
 	if err := os.WriteFile(tmp, data, perm); err != nil {
-		return err
+		return fmt.Errorf("write temp file %s: %w", tmp, err)
 	}
 	return os.Rename(tmp, path)
 }

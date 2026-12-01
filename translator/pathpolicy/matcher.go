@@ -124,7 +124,7 @@ func parseIAFallback(s string, sa *scionAddr) error {
 		// Just ISD.
 		isd, err := strconv.ParseUint(s, 10, 16)
 		if err != nil {
-			return err
+			return fmt.Errorf("parse ISD %q: %w", s, err)
 		}
 		sa.isd = uint16(isd)
 		return nil
@@ -135,14 +135,14 @@ func parseIAFallback(s string, sa *scionAddr) error {
 
 	isd, err := strconv.ParseUint(isdStr, 10, 16)
 	if err != nil {
-		return err
+		return fmt.Errorf("parse ISD %q: %w", isdStr, err)
 	}
 	sa.isd = uint16(isd)
 
 	if asnStr != "0" && asnStr != "" {
 		asn, err := strconv.ParseUint(asnStr, 10, 64)
 		if err != nil {
-			return err
+			return fmt.Errorf("parse ASN %q: %w", asnStr, err)
 		}
 		sa.asn = asn
 	}
