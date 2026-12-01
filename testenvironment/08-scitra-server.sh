@@ -118,7 +118,7 @@ start_and_verify_scitra() {
         export SCION_DAEMON_ADDRESS='$SCITRA_DAEMON_ADDR'
         nohup scitra-tun --interface '$SCITRA_HOST_IFACE' --address '$SCITRA_HOST_IP' \\
             -d '$SCITRA_DAEMON_ADDR' \\
-            --ports '$SCITRA_PORT' --ports 32001 --ports 32003 \\
+            --ports '$SCITRA_PORT' --ports 32001 --ports 32003 --ports 5201 \
             --scmp \\
             --log-level debug \\
             > '$LOGS_DIR/scitra-tun.log' 2>&1 &

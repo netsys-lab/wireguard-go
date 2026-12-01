@@ -138,8 +138,6 @@ export WG_CLIENT_IPV6="${WG_CLIENT_IPV6:-fc00:10fc::ffff:10.0.0.2/128}"
 # Custom translator routing prefix. Scitra-TUN itself uses fc00::/8.
 export WG_SCION_ROUTE_PREFIX="${WG_SCION_ROUTE_PREFIX:-fc00::/8}"
 
-export SCION_UNDERLAY_PORT="${SCION_UNDERLAY_PORT:-30041}"
-export SCION_LISTENER_PORT="$((SCION_UNDERLAY_PORT + 1))"
 export SCION_ENABLED="${SCION_ENABLED:-true}"
 export SCION_BOOTSTRAP_URL="${SCION_BOOTSTRAP_URL:-http://${WG_SERVER_IP%%/*}:8042}"
 

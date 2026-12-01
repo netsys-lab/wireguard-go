@@ -7,11 +7,16 @@ IP_DOCROOT="$SCRIPT_DIR/website/ip"
 SCION_DOCROOT="$SCRIPT_DIR/website/scion"
 
 TARGET_IP_URL="http://10.30.34.100:8080/"
-SCION_MAPPED_URL="http://[fc00:30fc:1600::ffff:a1e:2264]:8000/"
 
 TARGET_IP="10.30.34.100"
-SCION_MAPPED_IP="fc00:30fc:1600::ffff:a1e:2264"
+SCION_MAPPED_IP="$(cat "$SCRIPT_DIR/.runtime/state/website-ip.txt" 2>/dev/null)"
+if [[ -z "$SCION_MAPPED_IP" ]]; then
+    echo "website-ip.txt missing or empty; start the test environment first" >&2
+    exit 1
+fi
+SCION_MAPPED_URL="http://[$SCION_MAPPED_IP]:8000/"
 IPERF_PORT=5201
+IPERF_PLAIN_PORT=5200
 IPERF_DURATION=5
 
 ITERATIONS=10
@@ -25,6 +30,11 @@ if [[ -r "$CLIENT_MODE_FILE" ]] && [[ "$(<"$CLIENT_MODE_FILE")" == "scitra" ]]; 
     CLIENT_IPERF_PREFIX="Client Scitra"
 fi
 
+# Keep a copy of the whole output
+mkdir -p "$SCRIPT_DIR/.runtime/logs"
+BENCH_LOG="$SCRIPT_DIR/.runtime/logs/benchmark-$(date +%Y%m%d-%H%M%S).txt"
+exec > >(tee "$BENCH_LOG") 2>&1
+
 echo "============================================================"
 echo " UNIFIED SCION TRANSLATOR BENCHMARK & DIAGNOSTIC SUITE"
 echo " Client result: $CLIENT_RESULT_LABEL"
@@ -32,6 +42,7 @@ echo "============================================================"
 
 # --- CLEANUP TRAP ---
 cleanup() {
+    sudo ip netns exec ScitraServer pkill -f "iperf3.*${IPERF_PLAIN_PORT}" 2>/dev/null || true
     sudo ip netns exec ScitraServer pkill -f "iperf3.*${IPERF_PORT}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
@@ -165,16 +176,9 @@ run_load_test() {
     
     local start_time
     start_time=$(date +%s%N)
-    
-    for p in {1..10}; do
-        (
-            for r in {1..20}; do
-                sudo ip netns exec "$netns" curl -g -s -o /dev/null --max-time 3 "$url" || true
-            done
-        ) &
-    done
-    wait
-    
+
+    sudo ip netns exec "$netns" bash -c "seq 200 | xargs -P 10 -I{} curl -g -s -o /dev/null --max-time 3 '$url'" || true
+
     local end_time
     end_time=$(date +%s%N)
     local elapsed_sec
@@ -197,25 +201,17 @@ fi
 
 # --- 4. L4 TRANSPORT & PACKET LOSS DIAGNOSTICS (iperf3) ---
 echo ""
-echo "--- [4/4] L4 Transport Layer Diagnostics (iperf3 on mapped Port 8000) ---"
+echo "--- [4/4] L4 Transport Layer Diagnostics (iperf3 on Ports $IPERF_PLAIN_PORT/$IPERF_PORT) ---"
 
-# 1. Temporarily pause python http.server on port 8000
-sudo ip netns exec ScitraServer pkill -f "python3.*8000" 2>/dev/null || true
+# 1. Clean up any existing iperf3 servers on both ports
+sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PLAIN_PORT" 2>/dev/null || true
+sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PORT" 2>/dev/null || true
 sleep 1
 
-# 2. Start iperf3 server on port 8000 (bind to mapped IPv6 and IPv4)
-sudo ip netns exec ScitraServer pkill -f "iperf3.*8000" 2>/dev/null || true
+# 2. Start iperf3 servers: plain IP on IPERF_PLAIN_PORT, SCION-mapped on IPERF_PORT
+sudo ip netns exec ScitraServer iperf3 -s -B "$TARGET_IP" -p "$IPERF_PLAIN_PORT" -D
+sudo ip netns exec ScitraServer iperf3 -s -B "$SCION_MAPPED_IP" -p "$IPERF_PORT" -D
 sleep 1
-sudo ip netns exec ScitraServer iperf3 -s -p 8000 -D
-sleep 1
-
-# Function to restore python server when iperf finishes
-restore_http_server() {
-    sudo ip netns exec ScitraServer pkill -f "iperf3.*8000" 2>/dev/null || true
-    sudo ip netns exec ScitraServer python3 -m http.server 8000 \
-        --bind fc00:30fc:1600::ffff:a1e:2264 \
-        --directory "$SCION_DOCROOT" >/dev/null 2>&1 &
-}
 
 run_iperf_tcp() {
     local netns="$1"
@@ -223,6 +219,7 @@ run_iperf_tcp() {
     local mode="$3"
     local is_v6="$4"
     local label="$5"
+    local port="${6:-$IPERF_PORT}"
 
     local v6_arg=""
     if [ "$is_v6" = "true" ]; then v6_arg="-6"; fi
@@ -233,7 +230,7 @@ run_iperf_tcp() {
     echo -n "  [TCP $mode] ${label}... "
 
     local json_output
-    json_output=$(sudo ip netns exec "$netns" iperf3 $v6_arg -c "$target_ip" -p 8000 \
+    json_output=$(sudo ip netns exec "$netns" iperf3 $v6_arg -c "$target_ip" -p "$port" \
         -t "$IPERF_DURATION" $r_arg -J 2>/dev/null || echo "{}")
 
     local error_msg
@@ -257,6 +254,7 @@ run_iperf_udp() {
     local target_bw="$3"
     local is_v6="$4"
     local label="$5"
+    local port="${6:-$IPERF_PORT}"
 
     local v6_arg=""
     if [ "$is_v6" = "true" ]; then v6_arg="-6"; fi
@@ -264,7 +262,7 @@ run_iperf_udp() {
     echo -n "  [UDP @ $target_bw] ${label}... "
 
     local json_output
-    json_output=$(sudo ip netns exec "$netns" iperf3 $v6_arg -c "$target_ip" -p 8000 \
+    json_output=$(sudo ip netns exec "$netns" iperf3 $v6_arg -c "$target_ip" -p "$port" \
         -u -b "$target_bw" -t "$IPERF_DURATION" -J 2>/dev/null || echo "{}")
 
     local error_msg
@@ -283,26 +281,27 @@ run_iperf_udp() {
 }
 
 echo "1. Baseline A (Plain IP):"
-run_iperf_tcp "Server" "$TARGET_IP" "download" "false" "Plain IP Download"
-run_iperf_tcp "Server" "$TARGET_IP" "upload"   "false" "Plain IP Upload  "
-run_iperf_udp "Server" "$TARGET_IP" "30M"      "false" "Plain IP Stream  "
+run_iperf_tcp "Server" "$TARGET_IP" "download" "false" "Plain IP Download" "$IPERF_PLAIN_PORT"
+run_iperf_tcp "Server" "$TARGET_IP" "upload"   "false" "Plain IP Upload  " "$IPERF_PLAIN_PORT"
+run_iperf_udp "Server" "$TARGET_IP" "30M"      "false" "Plain IP Stream  " "$IPERF_PLAIN_PORT"
 
 if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
     echo "2. Baseline B (Scitra-TUN in Client):"
-    run_iperf_tcp "Client" "$SCION_MAPPED_IP" "download" "true" "Client Scitra Download"
-    run_iperf_tcp "Client" "$SCION_MAPPED_IP" "upload"   "true" "Client Scitra Upload  "
-    run_iperf_udp "Client" "$SCION_MAPPED_IP" "10M"      "true" "Client Scitra Stream  "
+    run_iperf_tcp "Client" "$SCION_MAPPED_IP" "download" "true" "Client Scitra Download" "$IPERF_PORT"
+    run_iperf_tcp "Client" "$SCION_MAPPED_IP" "upload"   "true" "Client Scitra Upload  " "$IPERF_PORT"
+    run_iperf_udp "Client" "$SCION_MAPPED_IP" "10M"      "true" "Client Scitra Stream  " "$IPERF_PORT"
 else
     echo "2. Baseline B (Reference Scitra-TUN):"
-    run_iperf_tcp "Server" "$SCION_MAPPED_IP" "download" "true" "Scitra Download"
-    run_iperf_tcp "Server" "$SCION_MAPPED_IP" "upload"   "true" "Scitra Upload  "
-    run_iperf_udp "Server" "$SCION_MAPPED_IP" "10M"      "true" "Scitra Stream  "
+    run_iperf_tcp "Server" "$SCION_MAPPED_IP" "download" "true" "Scitra Download" "$IPERF_PORT"
+    run_iperf_tcp "Server" "$SCION_MAPPED_IP" "upload"   "true" "Scitra Upload  " "$IPERF_PORT"
+    run_iperf_udp "Server" "$SCION_MAPPED_IP" "10M"      "true" "Scitra Stream  " "$IPERF_PORT"
 
     echo "3. $CLIENT_RESULT_LABEL:"
-    run_iperf_tcp "Client" "$SCION_MAPPED_IP" "download" "true" "$CLIENT_IPERF_PREFIX Download"
-    run_iperf_tcp "Client" "$SCION_MAPPED_IP" "upload"   "true" "$CLIENT_IPERF_PREFIX Upload  "
-    run_iperf_udp "Client" "$SCION_MAPPED_IP" "10M"      "true" "$CLIENT_IPERF_PREFIX Stream  "
+    run_iperf_tcp "Client" "$SCION_MAPPED_IP" "download" "true" "$CLIENT_IPERF_PREFIX Download" "$IPERF_PORT"
+    run_iperf_tcp "Client" "$SCION_MAPPED_IP" "upload"   "true" "$CLIENT_IPERF_PREFIX Upload  " "$IPERF_PORT"
+    run_iperf_udp "Client" "$SCION_MAPPED_IP" "10M"      "true" "$CLIENT_IPERF_PREFIX Stream  " "$IPERF_PORT"
 fi
 
-# Restore HTTP server on port 8000
-restore_http_server
+# Stop the iperf3 servers
+sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PLAIN_PORT" 2>/dev/null || true
+sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PORT" 2>/dev/null || true

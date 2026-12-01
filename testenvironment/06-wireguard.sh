@@ -21,7 +21,7 @@ wait_socket() {
 kill_iface() {
     local ns="$1" iface="$2"
     if is_namespace_running "$ns"; then
-        ip netns exec "$ns" pkill -f "wireguard-go.*$iface" 2>/dev/null || true
+        ip netns exec "$ns" pkill -f "^$BIN_DIR/wireguard-go --foreground $iface\$" 2>/dev/null || true
         ip netns exec "$ns" ip link del "$iface" 2>/dev/null || true
     fi
     rm -f "/var/run/wireguard/$iface.sock"
@@ -109,7 +109,6 @@ start_client() {
         export SCION_ENABLED=true
         export SCION_CONFIG_DIR='$SCION_CONFIG_DIR'
         export SCION_BOOTSTRAP_URL='$SCION_BOOTSTRAP_URL'
-        export SCION_UNDERLAY_PORT='$SCION_UNDERLAY_PORT'
         $policy_export
         exec '$BIN_DIR/wireguard-go' --foreground '$WG_CLIENT_IFACE' >> '$LOGS_DIR/wg-client.log' 2>&1
     " &

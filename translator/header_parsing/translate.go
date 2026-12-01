@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/netip"
 	"sync"
@@ -344,9 +343,9 @@ func NewTranslator(cache PathPool, localIA addr.IA, brAddr *net.UDPAddr, ifaceNa
 func (t *Translator) SetPolicyEngine(engine *pathpolicy.Engine) {
 	t.policyEngine.Store(engine)
 	if engine != nil {
-		log.Printf("[TRANSLATE] path policy engine configured")
+		t.log.Infof(scionlog.ComponentInit, "[TRANSLATE] path policy engine configured")
 	} else {
-		log.Printf("[TRANSLATE] path policy engine cleared (falling back to first-valid)")
+		t.log.Infof(scionlog.ComponentInit, "[TRANSLATE] path policy engine cleared (falling back to first-valid)")
 	}
 }
 
@@ -512,10 +511,8 @@ func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, override
 	if !overrideFound {
 		if t.policyEngine.Load() != nil {
 			selectedcachedpath = t.selectPathWithPolicy(CachedPaths, srcIA, dstIA)
-			log.Print("[PATHPOOL] using path policy")
 		} else {
 			selectedcachedpath = selectPath(CachedPaths)
-			log.Print("[PATHPOOL] NOT using path policy")
 		}
 	}
 
@@ -579,7 +576,7 @@ func (t *Translator) selectPathWithPolicy(paths []pathpool.CachedPath, srcIA, ds
 	}
 
 	// Fallback: if policy yields nothing, use first available.
-	log.Printf("[PATHPOLICY] policy yielded 0 paths, falling back to first-valid")
+	t.log.Debugf(scionlog.ComponentPathEngine, "[PATHPOLICY] policy yielded 0 paths, falling back to first-valid")
 	return paths[0]
 }
 
