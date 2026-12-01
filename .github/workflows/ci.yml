@@ -87,14 +87,15 @@ jobs:
         ln -sf $(which supervisord) bin/supervisord
         ln -sf $(which supervisorctl) bin/supervisorctl
 
-    # The scitra-tun and scion++-tools packages come from a privately operated
+    # The scitra-tun and scion2ip packages come from a privately operated
     # apt repository; the installed version is not pinned.
     - name: Install Scitra-TUN
       run: |
         sudo curl -fsSL https://lcschulz.de/scion/gpg/scion-lcschulz -o /usr/share/keyrings/scion-lcschulz.gpg
         echo "deb [arch=amd64 signed-by=/usr/share/keyrings/scion-lcschulz.gpg] https://lcschulz.de/scion/apt $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/scion-lcschulz.list
         sudo apt-get update
-        sudo apt-get install -y scitra-tun scion++-tools
+        sudo apt-get install -y scitra-tun scion2ip
+        dpkg-query -W scitra-tun scion2ip
 
     - name: Start Test Environment
       env:

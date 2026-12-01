@@ -116,9 +116,9 @@ start_and_verify_scitra() {
     : > "$LOGS_DIR/scitra-tun.log"
     ip netns exec "$SCITRA_NS" bash -c "
         export SCION_DAEMON_ADDRESS='$SCITRA_DAEMON_ADDR'
-        nohup scitra-tun '$SCITRA_HOST_IFACE' '$SCITRA_HOST_IP' \\
+        nohup scitra-tun --interface '$SCITRA_HOST_IFACE' --address '$SCITRA_HOST_IP' \\
             -d '$SCITRA_DAEMON_ADDR' \\
-            --ports '$SCITRA_PORT' 32001 32003 \\
+            --ports '$SCITRA_PORT' --ports 32001 --ports 32003 \\
             --scmp \\
             --log-level debug \\
             > '$LOGS_DIR/scitra-tun.log' 2>&1 &
@@ -127,7 +127,7 @@ start_and_verify_scitra() {
 
     # 1) Process must remain alive.
     wait_for 10 "Scitra-TUN process" \
-        "ip netns exec '$SCITRA_NS' pgrep -f 'scitra-tun' >/dev/null"
+        "kill -0 \$(cat '$SCITRA_PID_FILE') 2>/dev/null"
     log_success "Scitra-TUN process is running"
 
     # 2) Scitra must create its TUN interface.
@@ -166,7 +166,7 @@ start_and_verify_scitra() {
 
     # 6) Re-check process after initialization to catch immediate crashes.
     sleep 1
-    if ! ip netns exec "$SCITRA_NS" pgrep -f 'scitra-tun' >/dev/null; then
+    if ! kill -0 "$(cat "$SCITRA_PID_FILE")" 2>/dev/null; then
         log_error "Scitra-TUN exited after initialization"
         tail -n 50 "$LOGS_DIR/scitra-tun.log" >&2 || true
         return 1
@@ -231,7 +231,7 @@ verify_reference_tcp_path_without_custom_translator() {
 
     ip netns exec "$SERVER_NS" bash -c "
         export SCION_DAEMON_ADDRESS='$SOURCE_DAEMON_ADDR'
-        nohup scitra-tun '$WG_SERVER_IFACE' '$REFERENCE_SCITRA_IP' \
+        nohup scitra-tun --interface '$WG_SERVER_IFACE' --address '$REFERENCE_SCITRA_IP' \
             -d '$SOURCE_DAEMON_ADDR' \
             --log-level debug \
             > '$LOGS_DIR/reference-source-scitra.log' 2>&1 &
@@ -287,7 +287,7 @@ start_client_scitra() {
     echo "$mapped" > "$SCITRA_CLIENT_IP_FILE"
     : > "$LOGS_DIR/client-scitra.log"
     ip netns exec "$CLIENT_NS" env "SCION_DAEMON_ADDRESS=$SOURCE_DAEMON_ADDR" \
-        nohup scitra-tun "$CLIENT_VETH_IFACE" "$SCITRA_CLIENT_IP" \
+        nohup scitra-tun --interface "$CLIENT_VETH_IFACE" --address "$SCITRA_CLIENT_IP" \
         -d "$SOURCE_DAEMON_ADDR" \
         --log-level debug \
         >"$LOGS_DIR/client-scitra.log" 2>&1 &
