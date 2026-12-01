@@ -26,7 +26,9 @@ func (device *Device) OnPathReady(src, dst addr.IA) {
 
 	pending := device.scionPending()
 	if pending == nil {
-		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] event=flushing reason=nil-queue src=%s dst=%s", src, dst)
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"flushing/nil-queue", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] event=flushing reason=nil-queue srcIA=%s dstIA=%s", src, dst)
 		return
 	}
 
@@ -52,19 +54,26 @@ func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 
 	tr := device.scionTranslator()
 	if tr == nil {
-		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=translator-nil", p.packetID)
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"translation-failed/translator-nil", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] packetId=%d event=translation-failed reason=translator-nil", p.packetID)
 		return
 	}
 
 	if len(p.packet) < 1 {
-		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=empty-packet", p.packetID)
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"translation-failed/empty-packet", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] packetId=%d event=translation-failed reason=empty-packet", p.packetID)
 		return
 	}
 
 	switch p.packet[0] >> 4 {
 	case 6:
 		if len(p.packet) < ipv6.HeaderLen {
-			device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=packet-too-short len=%d", p.packetID, len(p.packet))
+			device.scionLog.ErrorfEvery(device.scionErrThrottle,
+				"translation-failed/packet-too-short", scionlog.ComponentEgressLifecycle,
+				"[SCION-EGRESS] packetId=%d event=translation-failed reason=packet-too-short len=%d",
+				p.packetID, len(p.packet))
 			return
 		}
 
@@ -73,7 +82,13 @@ func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 
 		peer := device.allowedips.Lookup(p.packet[IPv6offsetDst : IPv6offsetDst+net.IPv6len])
 		if peer == nil {
-			device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=peer-lookup-failed lookupStage=before-translation lookupDst=%s", p.packetID, dstIP.String())
+			device.scionLog.Debugf(scionlog.ComponentEgressLifecycle,
+				"[SCION-EGRESS] packetId=%d event=peer-lookup-failed lookupDst=%s",
+				p.packetID, dstIP.String())
+			device.scionLog.ErrorfEvery(device.scionErrThrottle,
+				"peer-lookup-failed/before-translation", scionlog.ComponentEgressLifecycle,
+				"[SCION-EGRESS] packetId=%d event=peer-lookup-failed lookupStage=before-translation",
+				p.packetID)
 			return
 		}
 		device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=peer-selected-original-dst lookupDst=%s", p.packetID, dstIP.String())
@@ -82,7 +97,10 @@ func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 		newpkt, err := tr.ReadOutboundPacket(p.packet, dstIP, srcIP, p.hostPort, true)
 		translateDur := time.Since(start)
 		if err != nil {
-			device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed duration=%v err=%v", p.packetID, translateDur, err)
+			device.scionLog.ErrorfEvery(device.scionErrThrottle,
+				"translation-failed/translate", scionlog.ComponentEgressLifecycle,
+				"[SCION-EGRESS] packetId=%d event=translation-failed duration=%v err=%v",
+				p.packetID, translateDur, err)
 			return
 		}
 
@@ -93,25 +111,34 @@ func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 		device.QueueOutboundPacket(peer, newpkt, p.packetID)
 
 	default:
-		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=unsupported-ip-version version=%d", p.packetID, p.packet[0]>>4)
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"translation-failed/unsupported-ip-version", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] packetId=%d event=translation-failed reason=unsupported-ip-version version=%d",
+			p.packetID, p.packet[0]>>4)
 	}
 }
 
 func (device *Device) QueueOutboundPacket(peer *Peer, pkt []byte, packetID uint64) {
 	if peer == nil {
-		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=peer-lookup-failed reason=nil-peer", packetID)
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"peer-lookup-failed/nil-peer", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] packetId=%d event=peer-lookup-failed reason=nil-peer", packetID)
 		return
 	}
 
 	if !peer.isRunning.Load() {
-		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=peer-lookup-failed reason=peer-not-running", packetID)
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"peer-lookup-failed/peer-not-running", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] packetId=%d event=peer-lookup-failed reason=peer-not-running", packetID)
 		return
 	}
 
 	elem := device.NewOutboundElement()
 
 	if len(pkt) > len(elem.buffer)-MessageTransportHeaderSize {
-		device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=queued-for-encryption-failed reason=packet-too-large len=%d max=%d",
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"queued-for-encryption-failed/packet-too-large", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] packetId=%d event=queued-for-encryption-failed reason=packet-too-large len=%d max=%d",
 			packetID, len(pkt), len(elem.buffer)-MessageTransportHeaderSize)
 		device.PutMessageBuffer(elem.buffer)
 		device.PutOutboundElement(elem)

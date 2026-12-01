@@ -105,12 +105,14 @@ type Device struct {
 		mtu    atomic.Int32
 	}
 
-	ipcMutex     sync.RWMutex
-	closed       chan struct{}
-	log          *Logger
-	scionLog     *scionlog.Logger
-	flowManager  *flow.Manager
-	pendingSCION atomic.Pointer[PendingSCIONQueue]
+	ipcMutex sync.RWMutex
+	closed   chan struct{}
+	log      *Logger
+	scionLog *scionlog.Logger
+	// scionErrThrottle limits repeated per-packet error logs of the SCION path.
+	scionErrThrottle *scionlog.Throttle
+	flowManager      *flow.Manager
+	pendingSCION     atomic.Pointer[PendingSCIONQueue]
 
 	scionFlowMu     sync.RWMutex
 	scionFlowStates map[flow.ID]SCIONEgressState
@@ -337,6 +339,7 @@ func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger, scionConfig
 	// Initialize SCION logger before any SCION work so that init
 	// messages can be routed through it.
 	device.scionLog = scionlog.NewLogger(logger.Verbosef, logger.Errorf)
+	device.scionErrThrottle = scionlog.NewThrottle(60*time.Second, 256)
 	if scionConfig.LogConfig != nil {
 		device.scionLog.SetConfig(*scionConfig.LogConfig)
 	}
