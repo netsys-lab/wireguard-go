@@ -36,11 +36,14 @@ fi
 source "$SCRIPT_DIR/lib/bench_meta.sh"
 
 # Run directory: --out DIR, default .runtime/bench/<date>-<time>-<commit>
+# --profile: record a CPU (10 s) and an allocation profile of the client during the bulk transfer.
 OUT_DIR=""
+DO_PROFILE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --out) OUT_DIR="${2:-}"; shift 2 ;;
-        *) echo "usage: $0 [--out DIR]" >&2; exit 2 ;;
+        --profile) DO_PROFILE=1; shift ;;
+        *) echo "usage: $0 [--out DIR] [--profile]" >&2; exit 2 ;;
     esac
 done
 if [[ -z "$OUT_DIR" ]]; then
@@ -109,11 +112,56 @@ printf 'target\telapsed_s\trps\n' > "$OUT_DIR/load.tsv"
 printf 'target\tmode\trun\tmbps\tretransmits\trtt_ms\n' > "$OUT_DIR/iperf.tsv"
 
 # --- CLEANUP TRAP ---
+PID_CPU_PROF=""
+PID_ALLOC_PROF=""
 cleanup() {
+    [[ -n "$PID_CPU_PROF" ]] && kill "$PID_CPU_PROF" 2>/dev/null
+    [[ -n "$PID_ALLOC_PROF" ]] && kill "$PID_ALLOC_PROF" 2>/dev/null
     sudo ip netns exec ScitraServer pkill -f "iperf3.*${IPERF_PLAIN_PORT}" 2>/dev/null || true
     sudo ip netns exec ScitraServer pkill -f "iperf3.*${IPERF_PORT}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
+
+# --- PROFILING HELPERS ---
+# start_profiling: starts the CPU (10 s) and allocation capture from the pprof endpoint of the
+# client (127.0.0.1:6060 in namespace Client) into $OUT_DIR/cpu.prof and $OUT_DIR/allocs.prof. Only active
+# with --profile; without a reachable endpoint (client started without WG_PPROF_ADDR) it warns
+# and the run continues without profiles.
+start_profiling() {
+    [[ "$DO_PROFILE" -eq 1 && -z "$PID_CPU_PROF" ]] || return 0
+    if ! sudo ip netns exec Client curl -s -f --max-time 3 \
+        "http://127.0.0.1:6060/debug/pprof/" > /dev/null 2>&1; then
+        echo "WARNING: --profile: no pprof endpoint at 127.0.0.1:6060 in namespace Client;"
+        echo "         start the test environment with WG_PPROF_ADDR=127.0.0.1:6060."
+        echo "         Continuing without profile."
+        DO_PROFILE=0
+        return 0
+    fi
+    echo "[PROFILER] Recording CPU (10 s) and allocation profile of the client..."
+    sudo ip netns exec Client curl -s -f \
+        "http://127.0.0.1:6060/debug/pprof/profile?seconds=10" > "$OUT_DIR/cpu.prof" 2>/dev/null &
+    PID_CPU_PROF=$!
+    sudo ip netns exec Client curl -s -f \
+        "http://127.0.0.1:6060/debug/pprof/allocs" > "$OUT_DIR/allocs.prof" 2>/dev/null &
+    PID_ALLOC_PROF=$!
+}
+
+# wait_profiling: waits for the captures started by start_profiling and tells where the
+# profiles are. Does nothing if none are running.
+wait_profiling() {
+    [[ -n "$PID_CPU_PROF" ]] || return 0
+    echo "[PROFILER] Waiting for the profiles..."
+    wait "$PID_CPU_PROF" 2>/dev/null || echo "WARNING: CPU profile capture failed"
+    wait "$PID_ALLOC_PROF" 2>/dev/null || echo "WARNING: allocation profile capture failed"
+    PID_CPU_PROF=""
+    PID_ALLOC_PROF=""
+    if [[ -s "$OUT_DIR/cpu.prof" ]]; then
+        echo "[PROFILER] CPU profile: $OUT_DIR/cpu.prof (go tool pprof -top, or -http=:8085)"
+    fi
+    if [[ -s "$OUT_DIR/allocs.prof" ]]; then
+        echo "[PROFILER] Allocation profile: $OUT_DIR/allocs.prof"
+    fi
+}
 
 # --- 0. PREPARE 50MB TEST PAYLOADS ---
 prepare_payloads() {
@@ -239,10 +287,14 @@ echo ""
 echo "--- [2/4] Sustained HTTP Bulk Throughput (50MB Transfer) ---"
 measure_throughput "Server" "$TARGET_IP_URL" "Baseline A (Plain IP)" plain
 if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
+    start_profiling
     measure_throughput "Client" "$SCION_MAPPED_URL" "Baseline B (Scitra-TUN in Client)" client
+    wait_profiling
 else
     measure_throughput "Server" "$SCION_MAPPED_URL" "Baseline B (Reference Scitra-TUN)" scitra
+    start_profiling
     measure_throughput "Client" "$SCION_MAPPED_URL" "$CLIENT_RESULT_LABEL" client
+    wait_profiling
 fi
 
 # --- 3. CONCURRENT LOAD / REQUEST RATE ---
@@ -449,6 +501,7 @@ write_summary() {
     done
 }
 
+wait_profiling
 write_summary
 echo ""
 echo "Results written to $OUT_DIR (summary.tsv, meta.txt, raw TSV and JSON files)"
