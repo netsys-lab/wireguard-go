@@ -36,22 +36,47 @@ fi
 source "$SCRIPT_DIR/lib/bench_meta.sh"
 
 # Run directory: --out DIR, default .runtime/bench/<date>-<time>-<commit>
+# --mode quick|full: quick (default) measures only "client" (our translator, or Scitra-TUN in the
+# client in Scitra client mode); full also measures plain, wg-plain and scitra.
 # --profile: record a CPU (10 s) and an allocation profile of the client during the bulk transfer.
 OUT_DIR=""
+MODE="quick"
 DO_PROFILE=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --out) OUT_DIR="${2:-}"; shift 2 ;;
+        --mode) MODE="${2:-}"; shift 2 ;;
         --profile) DO_PROFILE=1; shift ;;
-        *) echo "usage: $0 [--out DIR] [--profile]" >&2; exit 2 ;;
+        *) echo "usage: $0 [--mode quick|full] [--out DIR] [--profile]" >&2; exit 2 ;;
     esac
 done
+if [[ "$MODE" != "quick" && "$MODE" != "full" ]]; then
+    echo "invalid --mode '$MODE' (use quick or full)" >&2
+    exit 2
+fi
+
+# Which targets are measured: client always; the others only in full mode.
+# wg-plain needs the WireGuard client, which does not run in Scitra client mode.
+DO_PLAIN=0
+DO_WG_PLAIN=0
+DO_SCITRA=0
+WG_PLAIN_SKIPPED=0
+if [[ "$MODE" == "full" ]]; then
+    DO_PLAIN=1
+    if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
+        WG_PLAIN_SKIPPED=1
+    else
+        DO_WG_PLAIN=1
+        DO_SCITRA=1
+    fi
+fi
 if [[ -z "$OUT_DIR" ]]; then
     COMMIT_SHORT="$(git -C "$SCRIPT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
     OUT_DIR="$SCRIPT_DIR/.runtime/bench/$(date +%Y%m%d-%H%M%S)-$COMMIT_SHORT"
 fi
 mkdir -p "$OUT_DIR"
 write_bench_meta "$OUT_DIR"
+echo "mode=$MODE" >> "$OUT_DIR/meta.txt"
 
 # Keep a copy of the whole output
 mkdir -p "$SCRIPT_DIR/.runtime/logs"
@@ -60,6 +85,7 @@ exec > >(tee "$BENCH_LOG" "$OUT_DIR/benchmarks.txt") 2>&1
 
 echo "============================================================"
 echo " UNIFIED SCION TRANSLATOR BENCHMARK & DIAGNOSTIC SUITE"
+echo " Mode: $MODE"
 echo " Client result: $CLIENT_RESULT_LABEL"
 echo " Run directory: $OUT_DIR"
 echo "============================================================"
@@ -114,7 +140,26 @@ printf 'target\tmode\trun\tmbps\tretransmits\trtt_ms\n' > "$OUT_DIR/iperf.tsv"
 # --- CLEANUP TRAP ---
 PID_CPU_PROF=""
 PID_ALLOC_PROF=""
+WG_PLAIN_ROUTE_ADDED=0
+WG_PLAIN_RETURN_ADDED=0
+# WireGuard network of the client and the address of namespace Server on the target link; the
+# target namespace has no route back to the WireGuard network by default.
+WG_CLIENT_NET="10.0.0.0/24"
+SCITRA_GW="10.30.34.254"
+# remove_wg_plain_route: removes the routes that this script added for wg-plain (client to target
+# through wg-client, and the return route from the target to the WireGuard network).
+remove_wg_plain_route() {
+    if [[ "$WG_PLAIN_RETURN_ADDED" == 1 ]]; then
+        sudo ip netns exec ScitraServer ip route del "$WG_CLIENT_NET" via "$SCITRA_GW" 2>/dev/null || true
+        WG_PLAIN_RETURN_ADDED=0
+    fi
+    [[ "$WG_PLAIN_ROUTE_ADDED" == 1 ]] || return 0
+    sudo ip netns exec Client ip route del "$TARGET_IP/32" dev wg-client 2>/dev/null || true
+    WG_PLAIN_ROUTE_ADDED=0
+}
+
 cleanup() {
+    remove_wg_plain_route
     [[ -n "$PID_CPU_PROF" ]] && kill "$PID_CPU_PROF" 2>/dev/null
     [[ -n "$PID_ALLOC_PROF" ]] && kill "$PID_ALLOC_PROF" 2>/dev/null
     sudo ip netns exec ScitraServer pkill -f "iperf3.*${IPERF_PLAIN_PORT}" 2>/dev/null || true
@@ -190,6 +235,48 @@ prepare_payloads() {
 
 prepare_payloads
 
+# --- WG-PLAIN ROUTE ---
+# setup_wg_plain_route: the wg-plain target is the plain IPv4 website measured from namespace Client.
+# Its traffic has to leave through wg-client; if the route does not already do that, a /32 route is
+# added for the duration of the run (and removed again afterwards).
+setup_wg_plain_route() {
+    [[ "$DO_WG_PLAIN" == 1 ]] || return 0
+    if sudo ip netns exec Client ip route get "$TARGET_IP" 2>/dev/null | grep -q 'dev wg-client'; then
+        echo "wg-plain: route to $TARGET_IP already goes through wg-client."
+        return 0
+    fi
+    echo "wg-plain: adding route $TARGET_IP/32 via wg-client for this run."
+    if sudo ip netns exec Client ip route add "$TARGET_IP/32" dev wg-client; then
+        WG_PLAIN_ROUTE_ADDED=1
+    else
+        echo "WARNING: could not add route to $TARGET_IP via wg-client; skipping wg-plain"
+        DO_WG_PLAIN=0
+        return 0
+    fi
+    if ! sudo ip netns exec Client ip route get "$TARGET_IP" 2>/dev/null | grep -q 'dev wg-client'; then
+        echo "WARNING: route to $TARGET_IP does not use wg-client; skipping wg-plain"
+        remove_wg_plain_route
+        DO_WG_PLAIN=0
+        return 0
+    fi
+    if ! sudo ip netns exec ScitraServer ip route get 10.0.0.2 2>/dev/null | grep -q "via $SCITRA_GW"; then
+        echo "wg-plain: adding return route $WG_CLIENT_NET via $SCITRA_GW in ScitraServer for this run."
+        if sudo ip netns exec ScitraServer ip route add "$WG_CLIENT_NET" via "$SCITRA_GW"; then
+            WG_PLAIN_RETURN_ADDED=1
+        else
+            echo "WARNING: could not add the return route in ScitraServer; skipping wg-plain"
+            remove_wg_plain_route
+            DO_WG_PLAIN=0
+        fi
+    fi
+}
+
+echo "Mode: $MODE"
+if [[ "$WG_PLAIN_SKIPPED" == 1 ]]; then
+    echo "wg-plain skipped: Scitra client mode runs no WireGuard client."
+fi
+setup_wg_plain_route
+
 # --- 1. LATENCY BENCHMARK (HTTP) ---
 # measure_latency NETNS URL LABEL TARGET: one unscored warm-up request, then ITERATIONS requests,
 # one line each in latency.tsv; prints median (min-max) of connect, TTFB and total time.
@@ -235,11 +322,12 @@ measure_latency() {
 
 echo ""
 echo "--- [1/4] Connection & Processing Latency (HTTP) ---"
-measure_latency "Server" "$TARGET_IP_URL" "Baseline A (Plain IP)" plain
+[[ "$DO_PLAIN" == 1 ]] && measure_latency "Server" "$TARGET_IP_URL" "Baseline A (Plain IP)" plain
+[[ "$DO_WG_PLAIN" == 1 ]] && measure_latency "Client" "$TARGET_IP_URL" "Plain IP through WireGuard" wg-plain
 if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
     measure_latency "Client" "$SCION_MAPPED_URL" "Baseline B (Scitra-TUN in Client)" client
 else
-    measure_latency "Server" "$SCION_MAPPED_URL" "Baseline B (Reference Scitra-TUN)" scitra
+    [[ "$DO_SCITRA" == 1 ]] && measure_latency "Server" "$SCION_MAPPED_URL" "Baseline B (Reference Scitra-TUN)" scitra
     measure_latency "Client" "$SCION_MAPPED_URL" "$CLIENT_RESULT_LABEL" client
 fi
 
@@ -285,13 +373,14 @@ measure_throughput() {
 
 echo ""
 echo "--- [2/4] Sustained HTTP Bulk Throughput (50MB Transfer) ---"
-measure_throughput "Server" "$TARGET_IP_URL" "Baseline A (Plain IP)" plain
+[[ "$DO_PLAIN" == 1 ]] && measure_throughput "Server" "$TARGET_IP_URL" "Baseline A (Plain IP)" plain
+[[ "$DO_WG_PLAIN" == 1 ]] && measure_throughput "Client" "$TARGET_IP_URL" "Plain IP through WireGuard" wg-plain
 if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
     start_profiling
     measure_throughput "Client" "$SCION_MAPPED_URL" "Baseline B (Scitra-TUN in Client)" client
     wait_profiling
 else
-    measure_throughput "Server" "$SCION_MAPPED_URL" "Baseline B (Reference Scitra-TUN)" scitra
+    [[ "$DO_SCITRA" == 1 ]] && measure_throughput "Server" "$SCION_MAPPED_URL" "Baseline B (Reference Scitra-TUN)" scitra
     start_profiling
     measure_throughput "Client" "$SCION_MAPPED_URL" "$CLIENT_RESULT_LABEL" client
     wait_profiling
@@ -325,11 +414,12 @@ run_load_test() {
 
 echo ""
 echo "--- [3/4] Concurrency & Flow Scaling ---"
-run_load_test "Server" "$TARGET_IP_URL" "Baseline A (Plain IP)" plain
+[[ "$DO_PLAIN" == 1 ]] && run_load_test "Server" "$TARGET_IP_URL" "Baseline A (Plain IP)" plain
+[[ "$DO_WG_PLAIN" == 1 ]] && run_load_test "Client" "$TARGET_IP_URL" "Plain IP through WireGuard" wg-plain
 if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
     run_load_test "Client" "$SCION_MAPPED_URL" "Baseline B (Scitra-TUN in Client)" client
 else
-    run_load_test "Server" "$SCION_MAPPED_URL" "Baseline B (Reference Scitra-TUN)" scitra
+    [[ "$DO_SCITRA" == 1 ]] && run_load_test "Server" "$SCION_MAPPED_URL" "Baseline B (Reference Scitra-TUN)" scitra
     run_load_test "Client" "$SCION_MAPPED_URL" "$CLIENT_RESULT_LABEL" client
 fi
 
@@ -445,10 +535,19 @@ run_iperf_udp() {
     printf "Delivered: %'7.2f Mbps | Loss: %'5.2f%% | Jitter: %'5.2f ms\n" "$actual_mbps" "$loss_pct" "$jitter_ms"
 }
 
-echo "1. Baseline A (Plain IP):"
-run_iperf_tcp "Server" "$TARGET_IP" "download" "false" "Plain IP Download" "$IPERF_PLAIN_PORT" plain
-run_iperf_tcp "Server" "$TARGET_IP" "upload"   "false" "Plain IP Upload  " "$IPERF_PLAIN_PORT" plain
-run_iperf_udp "Server" "$TARGET_IP" "30M"      "false" "Plain IP Stream  " "$IPERF_PLAIN_PORT" plain
+if [[ "$DO_PLAIN" == 1 ]]; then
+    echo "1. Baseline A (Plain IP):"
+    run_iperf_tcp "Server" "$TARGET_IP" "download" "false" "Plain IP Download" "$IPERF_PLAIN_PORT" plain
+    run_iperf_tcp "Server" "$TARGET_IP" "upload"   "false" "Plain IP Upload  " "$IPERF_PLAIN_PORT" plain
+    run_iperf_udp "Server" "$TARGET_IP" "30M"      "false" "Plain IP Stream  " "$IPERF_PLAIN_PORT" plain
+fi
+
+if [[ "$DO_WG_PLAIN" == 1 ]]; then
+    echo "1b. Plain IP through WireGuard (from Client):"
+    run_iperf_tcp "Client" "$TARGET_IP" "download" "false" "WG Plain Download" "$IPERF_PLAIN_PORT" wg-plain
+    run_iperf_tcp "Client" "$TARGET_IP" "upload"   "false" "WG Plain Upload  " "$IPERF_PLAIN_PORT" wg-plain
+    run_iperf_udp "Client" "$TARGET_IP" "30M"      "false" "WG Plain Stream  " "$IPERF_PLAIN_PORT" wg-plain
+fi
 
 if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
     echo "2. Baseline B (Scitra-TUN in Client):"
@@ -456,10 +555,12 @@ if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
     run_iperf_tcp "Client" "$SCION_MAPPED_IP" "upload"   "true" "Client Scitra Upload  " "$IPERF_PORT" client
     run_iperf_udp "Client" "$SCION_MAPPED_IP" "10M"      "true" "Client Scitra Stream  " "$IPERF_PORT" client
 else
-    echo "2. Baseline B (Reference Scitra-TUN):"
-    run_iperf_tcp "Server" "$SCION_MAPPED_IP" "download" "true" "Scitra Download" "$IPERF_PORT" scitra
-    run_iperf_tcp "Server" "$SCION_MAPPED_IP" "upload"   "true" "Scitra Upload  " "$IPERF_PORT" scitra
-    run_iperf_udp "Server" "$SCION_MAPPED_IP" "10M"      "true" "Scitra Stream  " "$IPERF_PORT" scitra
+    if [[ "$DO_SCITRA" == 1 ]]; then
+        echo "2. Baseline B (Reference Scitra-TUN):"
+        run_iperf_tcp "Server" "$SCION_MAPPED_IP" "download" "true" "Scitra Download" "$IPERF_PORT" scitra
+        run_iperf_tcp "Server" "$SCION_MAPPED_IP" "upload"   "true" "Scitra Upload  " "$IPERF_PORT" scitra
+        run_iperf_udp "Server" "$SCION_MAPPED_IP" "10M"      "true" "Scitra Stream  " "$IPERF_PORT" scitra
+    fi
 
     echo "3. $CLIENT_RESULT_LABEL:"
     run_iperf_tcp "Client" "$SCION_MAPPED_IP" "download" "true" "$CLIENT_IPERF_PREFIX Download" "$IPERF_PORT" client
@@ -470,6 +571,7 @@ fi
 # Stop the iperf3 servers
 sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PLAIN_PORT" 2>/dev/null || true
 sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PORT" 2>/dev/null || true
+remove_wg_plain_route
 
 # --- SUMMARY ---
 # write_summary: computes median, min, max per metric and target from the TSV files into
@@ -493,7 +595,7 @@ write_summary() {
     for mode in upload:iperf_tcp_up_mbps download:iperf_tcp_down_mbps udp:iperf_udp_mbps; do
         metric="${mode#*:}"
         mode="${mode%%:*}"
-        for target in plain scitra client; do
+        for target in plain wg-plain scitra client; do
             line=$(tsv_stats "$OUT_DIR/iperf.tsv" 1,2 4 0 "$(printf '%s\t%s' "$target" "$mode")")
             [[ -z "$line" ]] && continue
             printf '%s\t%s\n' "$metric" "$(echo "$line" | cut -f1,3-)" >> "$out"

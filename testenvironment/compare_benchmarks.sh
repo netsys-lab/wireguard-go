@@ -75,7 +75,7 @@ else
 fi
 
 echo ""
-for key in log_level client_mode scion cpu; do
+for key in log_level client_mode mode scion cpu; do
     warn_if_different "$key"
 done
 

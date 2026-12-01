@@ -134,7 +134,9 @@ Expected result: `Results: 7 passed, 0 failed.`
 
 ```bash
 sudo LOG_LEVEL=error SCION_DIR=/path/to/scion ./testenvironment.bash up   # low log level, otherwise logging is measured
-./run_benchmarks.sh --out ../bench-runs/<name>                             # about 10 minutes
+./run_benchmarks.sh --out ../bench-runs/<name>                             # --mode quick, about 5 minutes
+./run_benchmarks.sh --mode full --out ../bench-runs/<name>                 # all targets, about 15 minutes
+./run_reference_benchmarks.sh --out ../bench-runs/<name>                   # full set, about 30 minutes
 ./run_go_benchmarks.sh --out ../bench-runs/<name>                          # Go micro-benchmarks, no environment needed
 ```
 
@@ -143,6 +145,18 @@ Do **not** run `run_all.sh` between `up` and the benchmark: it restarts the envi
 Without `--out`, results go to `.runtime/bench/<date>-<time>-<commit>/`. `--profile` additionally records a CPU and allocation
 profile of our client (start the environment with `WG_PPROF_ADDR=127.0.0.1:6060`); view it with
 `go tool pprof -top <dir>/cpu.prof`.
+
+### Modes
+
+- `--mode quick` (default, about 5 minutes): measures only `client`, i.e. our translator (or Scitra-TUN in the client with
+  `up --scitra-client`). Use it after each change.
+- `--mode full` (about 15 minutes): measures `plain`, `wg-plain`, `scitra` and `client`. With `up --scitra-client` there is no
+  WireGuard client, so `wg-plain` and `scitra` are skipped and only `plain` and `client` are measured.
+- `run_reference_benchmarks.sh --out DIR` (about 30 minutes): starts the environment, runs `--mode full` into `DIR/full`,
+  restarts it with `--scitra-client`, runs `--mode quick` into `DIR/reference-client` and stops the environment. Use it on a new
+  machine and after a new SCION or Scitra-TUN version. `SCION_DIR` and `LOG_LEVEL` (default `error`) are passed on.
+
+The mode is recorded as `mode=` in `meta.txt`.
 
 ### What a run directory contains
 
@@ -155,8 +169,21 @@ profile of our client (start the environment with `WG_PPROF_ADDR=127.0.0.1:6060`
 | `summary.tsv` | per metric and target: median, min, max, number of measurements, successful ones |
 | `go-bench.txt` | output of `go test -bench`, unchanged (from `run_go_benchmarks.sh`) |
 
-Targets: `plain` (plain IPv4, no SCION), `scitra` (reference Scitra-TUN in `Server`), `client` (our translator, or Scitra-TUN
-with `--scitra-client`).
+| Target | What is measured |
+|---|---|
+| `plain` | plain IPv4 in `Server`, no WireGuard, no SCION |
+| `wg-plain` | plain IPv4 from `Client` through WireGuard – isolates the WireGuard cost |
+| `scitra` | reference Scitra-TUN in `Server` (different starting point, not a fair comparison) |
+| `client` | our translator (or Scitra-TUN in the client with `--scitra-client`) |
+
+`wg-plain` needs the route to `10.30.34.100` in `Client` to go through `wg-client`. If it does not, the benchmark adds a `/32`
+route for the duration of the run and removes it afterwards.
+
+### Decomposition
+
+The targets split the cost step by step: `plain` → `wg-plain` adds WireGuard; `wg-plain` → `client` adds the SCION translator and
+the SCION path. As a reference, `plain` → Scitra-TUN in the client (`reference-client`) shows what the official translator
+costs when it also runs in the client.
 
 ### Measurements
 
@@ -179,7 +206,7 @@ environment), plus the upstream WireGuard benchmarks in `device/` and the flow m
 ```
 
 `compare_benchmarks.sh` prints old and new median, the change in percent and both ranges per metric. `within noise` means the
-min–max ranges overlap; otherwise `better` or `worse`. It warns if log level, client mode, SCION version or CPU differ, and runs
+min–max ranges overlap; otherwise `better` or `worse`. It warns if log level, client mode, mode, SCION version or CPU differ (only targets present in both runs are compared), and runs
 `benchstat` on the Go results if it is installed (`go install golang.org/x/perf/cmd/benchstat@latest`).
 
 ### Reading the numbers
@@ -201,7 +228,10 @@ min–max ranges overlap; otherwise `better` or `worse`. It warns if log level, 
 - **Integration tests:** builds SCION at the version from `go.mod`, installs Scitra-TUN, starts this environment and runs
   `run_all.sh`; logs and a packet capture are uploaded on failure.
 
-Benchmarks do **not** run in CI (shared runners give no stable numbers). Run them locally and paste the output of
+- **Benchmark smoke test:** `go test -run '^$' -bench . -benchtime 1x ./translator/header_parsing/ ./flow/` runs each Go
+  benchmark once, to check that they still compile and run. The numbers are not evaluated.
+
+Benchmark numbers are **not** evaluated in CI (shared runners give no stable numbers). Run them locally and paste the output of
 `compare_benchmarks.sh` into the pull request.
 
 ## 7. Troubleshooting
