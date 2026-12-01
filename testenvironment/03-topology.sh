@@ -28,6 +28,16 @@ generate() {
 
     [[ -d "$SCION_DIR/gen/AS$SOURCE_ASN" ]] || { log_error "Missing generated source AS directory AS$SOURCE_ASN"; return 1; }
     [[ -d "$SCION_DIR/gen/AS$TARGET_ASN" ]] || { log_error "Missing generated target AS directory AS$TARGET_ASN"; return 1; }
+
+    # Since SCION v0.15.2 border routers deliver only ports inside dispatched_ports directly to end
+    # hosts (the generator default is 31000-32767); the test targets use other ports (8000, 5201, ...).
+    local topo tmp
+    for topo in "$SCION_DIR"/gen/AS*/topology.json; do
+        tmp="$(mktemp)"
+        jq '.dispatched_ports = "1-65535"' "$topo" > "$tmp" && cat "$tmp" > "$topo"
+        rm -f "$tmp"
+    done
+    log_info "dispatched_ports set to 1-65535 in all generated ASes"
     log_success "SCION topology generated"
 }
 
