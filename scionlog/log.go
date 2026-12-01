@@ -96,11 +96,16 @@ func (l *Logger) shouldLog(level LogLevel, comp Component) bool {
 
 // Enabled reports whether a message of the given level and component would be
 // emitted by Tracef, Debugf, Infof or Warnf. Callers use it to skip expensive
-// argument preparation. In builds without the "debug" build tag it reports false
-// for LogTrace and LogDebug.
+// argument preparation. Trace, debug and info messages depend on the level and the
+// component filter; warnings and errors depend only on the level, like Warnf and
+// Errorf. In builds without the "debug" build tag it reports false for LogTrace
+// and LogDebug.
 func (l *Logger) Enabled(level LogLevel, comp Component) bool {
 	if !compiledDebug && level < LogInfo {
 		return false
+	}
+	if level >= LogWarn {
+		return l.config.Load().Level <= level
 	}
 	return l.shouldLog(level, comp)
 }

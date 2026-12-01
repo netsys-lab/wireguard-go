@@ -495,6 +495,9 @@ func TestEnabledMatchesShouldLog(t *testing.T) {
 		for _, lv := range levels {
 			for _, c := range comps {
 				want := l.shouldLog(lv, c) && (compiledDebug || lv >= LogInfo)
+				if lv >= LogWarn {
+					want = l.config.Load().Level <= lv
+				}
 				if l.Enabled(lv, c) != want {
 					t.Errorf("Enabled differs from expectation for level %d comp %s", lv, c)
 				}
