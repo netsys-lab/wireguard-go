@@ -51,7 +51,6 @@ start_server() {
     kill_iface "$SERVER_NS" "$WG_SERVER_IFACE"
     : > "$LOGS_DIR/wg-server.log"
     ip netns exec "$SERVER_NS" bash -c "
-        export WG_I_PREFER_BUGGY_USERSPACE_TO_POLISHED_KMOD=1
         export LOG_LEVEL='$LOG_LEVEL'
         export SCION_ENABLED=false
         exec '$BIN_DIR/wireguard-go' --foreground '$WG_SERVER_IFACE' >> '$LOGS_DIR/wg-server.log' 2>&1
@@ -104,7 +103,6 @@ start_client() {
     fi
 
     ip netns exec "$CLIENT_NS" bash -c "
-        export WG_I_PREFER_BUGGY_USERSPACE_TO_POLISHED_KMOD=1
         export LOG_LEVEL='$LOG_LEVEL'
         export SCION_ENABLED=true
         export SCION_CONFIG_DIR='$SCION_CONFIG_DIR'
