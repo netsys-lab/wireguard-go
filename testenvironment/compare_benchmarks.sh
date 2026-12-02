@@ -42,7 +42,8 @@ echo "cpu_idle: old $(meta_value "$OLD" cpu_idle)%, new $(meta_value "$NEW" cpu_
 echo ""
 
 if [[ -r "$OLD/summary.tsv" && -r "$NEW/summary.tsv" ]]; then
-    # Metrics ending in _ms: smaller is better; _mbps and _rps: larger is better. With only one
+    # Metrics ending in _ms and cpu_* (CPU time per megabit): smaller is better; _mbps and _rps:
+    # larger is better. With only one
     # successful measurement on either side there is no range, so the note is "single value".
     LC_ALL=C awk -F'\t' '
         FNR == 1 { next }
@@ -58,7 +59,7 @@ if [[ -r "$OLD/summary.tsv" && -r "$NEW/summary.tsv" ]]; then
                 if (ook[key] + 0 <= 1 || $7 + 0 <= 1) note = "single value"
                 else if (omax[key] + 0 >= $4 + 0 && $5 + 0 >= omin[key] + 0) note = "within noise"
                 else {
-                    lower_better = ($1 ~ /_ms$/)
+                    lower_better = ($1 ~ /_ms$/ || $1 ~ /^cpu_/)
                     improved = (n + 0 < o + 0) ? lower_better : !lower_better
                     note = improved ? "better" : "worse"
                 }

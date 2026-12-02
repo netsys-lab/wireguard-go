@@ -176,6 +176,8 @@ export SCITRA_CLIENT_IP="${SCITRA_CLIENT_IP:-${CLIENT_VETH_IP%%/*}}"
 export SCITRA_CLIENT_PID_FILE="${SCITRA_CLIENT_PID_FILE:-$STATE_DIR/client-scitra.pid}"
 export SCITRA_CLIENT_IP_FILE="${SCITRA_CLIENT_IP_FILE:-$STATE_DIR/client-scitra-ip.txt}"
 export CLIENT_MODE_FILE="${CLIENT_MODE_FILE:-$STATE_DIR/client-mode}"
+# Process id of the wireguard-go client (our translator), used by the benchmarks to read its CPU time.
+export WG_CLIENT_PID_FILE="${WG_CLIENT_PID_FILE:-$STATE_DIR/wg-client.pid}"
 
 # -----------------------------------------------------------------------------
 # Dependency management
@@ -196,6 +198,14 @@ export AUTO_INSTALL_DEPS="${AUTO_INSTALL_DEPS:-1}"
 # Logging
 # -----------------------------------------------------------------------------
 export LOG_LEVEL="${LOG_LEVEL:-verbose}"
+# Log level of all Scitra-TUN instances (trace, debug, info, warning, error, critical). Benchmarks
+# start the environment with LOG_LEVEL=error; Scitra-TUN then logs only errors as well, so both
+# translators pay the same logging cost. Otherwise debug, as before.
+if [[ "$LOG_LEVEL" == error ]]; then
+    export SCITRA_LOG_LEVEL="${SCITRA_LOG_LEVEL:-error}"
+else
+    export SCITRA_LOG_LEVEL="${SCITRA_LOG_LEVEL:-debug}"
+fi
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
 
 log_info()    { echo -e "${BLUE}[INFO]${NC} $*"; }

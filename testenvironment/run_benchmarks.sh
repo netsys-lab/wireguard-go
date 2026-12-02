@@ -34,6 +34,8 @@ fi
 
 # shellcheck source=lib/bench_meta.sh
 source "$SCRIPT_DIR/lib/bench_meta.sh"
+# shellcheck source=lib/bench_cpu.sh
+source "$SCRIPT_DIR/lib/bench_cpu.sh"
 
 # Run directory: --out DIR, default .runtime/bench/<date>-<time>-<commit>
 # --mode quick|full: quick (default) measures only "client" (our translator, or Scitra-TUN in the
@@ -144,6 +146,7 @@ printf 'target\titeration\tconnect_ms\tttfb_ms\ttotal_ms\thttp_code\n' > "$OUT_D
 printf 'target\trun\tmbps\thttp_code\n' > "$OUT_DIR/bulk.tsv"
 printf 'target\telapsed_s\trps\n' > "$OUT_DIR/load.tsv"
 printf 'target\tmode\trun\tmbps\tretransmits\trtt_ms\n' > "$OUT_DIR/iperf.tsv"
+bench_cost_header > "$OUT_DIR/cpu.tsv"
 
 # --- CLEANUP TRAP ---
 PID_CPU_PROF=""
@@ -576,6 +579,46 @@ else
     run_iperf_udp "Client" "$SCION_MAPPED_IP" "10M"      "true" "$CLIENT_IPERF_PREFIX Stream  " "$IPERF_PORT" client
 fi
 
+# --- 4b. COST AT A FIXED RATE ---
+# read_pid FILE: prints the process id stored in FILE; nothing if the file is missing or empty.
+read_pid() {
+    [[ -s "$1" ]] && head -1 "$1" || true
+}
+
+# cost_target TARGET NS PIDFILE LABEL IP IS_V6 PORT: bench_cost for the process in PIDFILE; a
+# missing PID file skips the target with a note.
+cost_target() {
+    local pid
+    pid="$(read_pid "$3")"
+    if [[ -z "$pid" ]]; then
+        echo "  [cost] $4: skipped ($3 missing; start the environment again)"
+        return 0
+    fi
+    bench_cost "$1" "$2" "$pid" "$4" "$5" "$6" "$7"
+}
+
+WG_CLIENT_PID_FILE="${WG_CLIENT_PID_FILE:-$STATE_DIR_BENCH/wg-client.pid}"
+SCITRA_CLIENT_PID_FILE="${SCITRA_CLIENT_PID_FILE:-$STATE_DIR_BENCH/client-scitra.pid}"
+REFERENCE_SCITRA_PID_FILE="${REFERENCE_SCITRA_PID_FILE:-$STATE_DIR_BENCH/reference-scitra.pid}"
+echo ""
+echo "--- [4b] CPU time per megabit at a fixed rate" \
+    "($BENCH_COST_RATE, ${BENCH_COST_SECONDS}s x $BENCH_COST_RUNS) ---"
+if [[ "$DO_WG_PLAIN" == 1 ]]; then
+    cost_target wg-plain Client "$WG_CLIENT_PID_FILE" "Plain IP through WireGuard" \
+        "$TARGET_IP" false "$IPERF_PLAIN_PORT"
+fi
+if [[ "$DO_SCITRA" == 1 ]]; then
+    cost_target scitra Server "$REFERENCE_SCITRA_PID_FILE" "Reference Scitra-TUN" \
+        "$SCION_MAPPED_IP" true "$IPERF_PORT"
+fi
+if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
+    cost_target client Client "$SCITRA_CLIENT_PID_FILE" "Scitra-TUN in Client" \
+        "$SCION_MAPPED_IP" true "$IPERF_PORT"
+else
+    cost_target client Client "$WG_CLIENT_PID_FILE" "$CLIENT_RESULT_LABEL" \
+        "$SCION_MAPPED_IP" true "$IPERF_PORT"
+fi
+
 # Stop the iperf3 servers
 sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PLAIN_PORT" 2>/dev/null || true
 sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PORT" 2>/dev/null || true
@@ -584,6 +627,8 @@ remove_wg_plain_route
 # --- SUMMARY ---
 # write_summary: computes median, min, max per metric and target from the TSV files into
 # summary.tsv (columns: metric target median min max n ok; n = measurements, ok = successful ones).
+# cpu_ms_per_mbit (CPU milliseconds of the translator process per megabit sent; smaller is better)
+# comes from cpu.tsv.
 write_summary() {
     local out="$OUT_DIR/summary.tsv"
     printf 'metric\ttarget\tmedian\tmin\tmax\tn\tok\n' > "$out"
@@ -597,6 +642,7 @@ write_summary() {
     summarize "$OUT_DIR/latency.tsv" 5 6 latency_total_ms
     summarize "$OUT_DIR/bulk.tsv" 3 4 bulk_mbps
     summarize "$OUT_DIR/load.tsv" 3 0 load_rps
+    summarize "$OUT_DIR/cpu.tsv" 12 0 cpu_ms_per_mbit
 
     # iperf: one metric per mode and target: MODE METRIC
     local mode metric target line

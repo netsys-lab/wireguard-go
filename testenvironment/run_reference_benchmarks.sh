@@ -9,6 +9,8 @@ set -uo pipefail
 # Usage: run_reference_benchmarks.sh --out DIR
 # Result: DIR/full and DIR/reference-client, each a run directory of run_benchmarks.sh, and
 # DIR/overview.tsv, which puts all targets side by side (see write_overview).
+# After each start it waits BENCH_SETTLE_SECONDS (default 120) so that SCION finishes building
+# paths; otherwise the machine is still loaded and the numbers are not comparable.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -34,21 +36,31 @@ ENV_ARGS=("LOG_LEVEL=${LOG_LEVEL:-error}")
 # wg-plain, scitra, client = our translator, scitra-client = Scitra-TUN in the client) and two
 # derived columns: wg_cost = what WireGuard costs compared with plain IP (throughput: share lost in
 # percent; latency: added milliseconds), vs_scitra_client = our translator compared with
-# Scitra-TUN in the client (throughput: percent reached; latency: added milliseconds).
+# Scitra-TUN in the client (throughput: percent reached; latency: added milliseconds;
+# cpu_ms_per_mbit: our CPU time as a percentage of Scitra-TUN's), plus the row cpu_translation_ms_per_mbit (client minus wg-plain).
 write_overview() {
     local dir="$1"
     awk -f "$SCRIPT_DIR/lib/bench_overview.awk" \
         "$dir/full/summary.tsv" "$dir/reference-client/summary.tsv" > "$dir/overview.tsv"
 }
 
+# settle: waits BENCH_SETTLE_SECONDS (default 120) after an environment start.
+settle() {
+    local secs="${BENCH_SETTLE_SECONDS:-120}"
+    echo "Waiting ${secs}s for SCION to settle (BENCH_SETTLE_SECONDS)..."
+    sleep "$secs"
+}
+
 cd "$SCRIPT_DIR" || exit 1
 
 echo "== [1/3] Our translator in the client: full run =="
 sudo env "${ENV_ARGS[@]}" ./testenvironment.bash up || exit 1
+settle
 ./run_benchmarks.sh --mode full --out "$OUT_DIR/full" || exit 1
 
 echo "== [2/3] Scitra-TUN in the client: reference run =="
 sudo env "${ENV_ARGS[@]}" ./testenvironment.bash up --scitra-client || exit 1
+settle
 ./run_benchmarks.sh --mode quick --out "$OUT_DIR/reference-client" || exit 1
 
 echo "== [3/3] Stopping the environment =="
