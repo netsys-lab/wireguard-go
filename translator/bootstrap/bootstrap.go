@@ -13,6 +13,13 @@ import (
 	"time"
 )
 
+// Upper bounds for the bootstrap downloads; larger responses are rejected.
+const (
+	maxTopologyBytes = 1 << 20
+	maxTRCListBytes  = 1 << 20
+	maxTRCBytes      = 64 << 10
+)
+
 // Matches bootstrap-server.py: /trcs returns [{"id":{"isd":..,"base_number":..,"serial_number":..}}]
 type trcListItem struct {
 	ID trcID `json:"id"`
@@ -64,7 +71,7 @@ func BootstrapFetch(ctx context.Context, baseURL, configDir string) error {
 	}
 
 	// 1) topology.json
-	topoBytes, err := httpGet(ctx, client, base+"/topology", "application/json")
+	topoBytes, err := httpGet(ctx, client, base+"/topology", "application/json", maxTopologyBytes)
 	if err != nil {
 		return fmt.Errorf("fetch /topology.json: %w", err)
 	}
@@ -73,7 +80,7 @@ func BootstrapFetch(ctx context.Context, baseURL, configDir string) error {
 	}
 
 	// 2) trcs list
-	trcListBytes, err := httpGet(ctx, client, base+"/trcs", "application/json")
+	trcListBytes, err := httpGet(ctx, client, base+"/trcs", "application/json", maxTRCListBytes)
 	if err != nil {
 		return fmt.Errorf("fetch /trcs: %w", err)
 	}
@@ -87,7 +94,7 @@ func BootstrapFetch(ctx context.Context, baseURL, configDir string) error {
 		id := item.ID
 		blobURL := fmt.Sprintf("%s/trcs/isd%d-b%d-s%d/blob", base, id.ISD, id.BaseNumber, id.Serial)
 
-		blobBytes, err := httpGet(ctx, client, blobURL, "") // script uses text/plain; accept anything
+		blobBytes, err := httpGet(ctx, client, blobURL, "", maxTRCBytes) // script uses text/plain; accept anything
 		if err != nil {
 			return fmt.Errorf("fetch TRC blob (ISD%d-B%d-S%d): %w", id.ISD, id.BaseNumber, id.Serial, err)
 		}
@@ -106,7 +113,9 @@ func BootstrapFetch(ctx context.Context, baseURL, configDir string) error {
 
 // httpGet downloads a URL and returns the body. If wantContentType != "",
 // we require the Content-Type to contain that substring (best-effort).
-func httpGet(ctx context.Context, client *http.Client, url string, wantContentType string) ([]byte, error) {
+// A body longer than limit bytes is rejected with a "response exceeds" error.
+func httpGet(ctx context.Context, client *http.Client, url string, wantContentType string,
+	limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request for %s: %w", url, err)
@@ -130,7 +139,14 @@ func httpGet(ctx context.Context, client *http.Client, url string, wantContentTy
 		}
 	}
 
-	return io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read body of %s: %w", url, err)
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("response exceeds %d bytes", limit)
+	}
+	return body, nil
 }
 
 // atomicWriteFile writes data to a temp file then renames it.
