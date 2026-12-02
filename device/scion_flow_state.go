@@ -63,6 +63,11 @@ type FlowPathDTO struct {
 	BottleneckKbps     *uint64 `json:"bottleneckKbps,omitempty"`
 	BandwidthComplete  *bool   `json:"bandwidthComplete,omitempty"`
 	InterAsLinks       int     `json:"interAsLinks"`
+
+	// BlockedUntil (RFC 3339) and BlockReason are set while the path is blocked
+	// after a detected failure; BlockReason is scmp.
+	BlockedUntil string `json:"blockedUntil,omitempty"`
+	BlockReason  string `json:"blockReason,omitempty"`
 }
 
 // GeoDTO is the geographic location of one hop from the path metadata.

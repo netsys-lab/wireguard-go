@@ -530,6 +530,9 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 					// SCION transport: try SCMP first (informational and errors), then TCP/UDP
 					if scmpInfo, err := header_parsing.ExtractSCMPInfo(elem.packet); err == nil {
 						if scmpInfo.IsError {
+							// Block paths named by interface-down messages before the
+							// flow lookup; the packet itself is handled unchanged below.
+							device.handleSCMPPathFault(elem.packet)
 							// SCMP error: correlate via quoted packet
 							if scmpInfo.QuotedTuple != nil {
 								qt := scmpInfo.QuotedTuple

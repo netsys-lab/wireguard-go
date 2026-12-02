@@ -25,7 +25,7 @@ Standard network tools (`ping`, `curl`, `nc`, `iperf3`) run inside the `Client` 
 | `04_udp_echo.sh` | Datagram Translation | Validates connectionless UDP encapsulation and payload integrity. |
 | `05_mtu_fragmentation.sh` | IP Layer Fragmentation | Validates IP fragmentation handling when payloads exceed tunnel MTU. |
 | `06_concurrent_streams.sh` | NAT Table Concurrency | Validates concurrent connection tracking, multiplexing, and state locking. |
-| `07_failover.sh` | Dynamic Path Rerouting | Validates automatic failover to alternative SCION paths upon border router loss. |
+| `07_failover_link.sh` | Link Loss Rerouting | Validates failover when the inter-AS link of the active path goes down and a router reports it (SCMP). |
 
 ---
 
@@ -48,6 +48,16 @@ Standard network tools (`ping`, `curl`, `nc`, `iperf3`) run inside the `Client` 
 * **The Issue:** A naive NAT table might work for a single connection but fail under load. "NAT table concurrency" refers to the ability of the translator to safely handle multiple packets arriving at the exact same time that need to update or read the state table. If the code isn't thread-safe (e.g. missing mutex locks), it will crash or corrupt connections. "Port multiplexing" is the ability to assign unique ports to outgoing traffic and reliably map incoming traffic back to the correct original socket.
 * **Design Decision:** The test elevates the `iperf3` parallel stream count (`-P 8`) and payload size (`-n 1M`). This fires 8 simultaneous, heavy TCP streams through the translator. By doing this, we aggressively stress the concurrent read/write state locks of the NAT table. It verifies that port multiplexing correctly isolates the 8 streams from each other without cross-talk, and that the state table doesn't leak memory or exhaust ports during rapid connection creation and teardown.
 
-### 5. Topology State Preservation on Failure (`07_failover.sh`)
-* **The Issue:** If `set -e` aborts execution after terminating a border router, the router remains stopped, corrupting subsequent test runs.
-* **Design Decision:** Router restoration is bound to a Bash `EXIT` trap, guaranteeing that the SCION topology returns to an operational state regardless of whether the test passes, fails, or is interrupted.
+### 5. Failover on Inter-AS Link Loss (`07_failover_link.sh`)
+* **The Issue:** When an inter-AS link of the active path goes down, the border router in front of it reports
+  `ExternalInterfaceDown` (SCMP). The client must move its traffic to a path that avoids the failed interface.
+* **Design Decision:** The test captures traffic to the source AS border routers, finds the router the client actually uses
+  and stops the border router in the neighbouring AS that terminates the first inter-AS interface of that router (matching
+  the underlay addresses in both `topology.json` files). Router restoration is bound to a Bash `EXIT` trap, so the SCION
+  topology returns to an operational state whether the test passes, fails or is interrupted. The shared measuring functions
+  live in `lib/failover_common.sh`.
+* **What it checks:** While pinging every 0.2 s, it passes only if, within `FAILOVER_OBSERVE_S` seconds (default 150),
+  traffic goes to another border router, a reply arrives for a ping sent after the stop **and** the client log contains
+  `ExternalInterfaceDown` lines after the stop (`scmp_extifdown_seen=yes`). The switch time is printed and written to
+  `failover-link-result.txt` in the log directory; it does not decide the result unless `FAILOVER_MAX_SWITCH_S` is set.
+* **Expected:** green. The client blocks the paths through the reported interface and switches.

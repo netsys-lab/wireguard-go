@@ -82,6 +82,9 @@ type Device struct {
 	pathPool   atomic.Pointer[pathcache.PathPool]
 	translator atomic.Pointer[header_parsing.Translator]
 
+	// failover holds the active failover configuration; nil means defaults (all on).
+	failover atomic.Pointer[FailoverConfig]
+
 	// scionRetriever owns the standalone SCION connector behind pathPool.
 	// It is closed in Close() so a tunnel restart does not leak it.
 	scionRetriever *daemon.SciondRetriever
@@ -532,6 +535,8 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	})
 
 	device.scionRetriever = retriever
+	failoverCfg := scionConfig.Failover
+	device.failover.Store(&failoverCfg)
 	pathPool.SetRefreshCallback(device.OnPathReady)
 	device.publishSCIONRuntime(translator, pathPool, pendingSCION)
 
@@ -830,6 +835,8 @@ func (device *Device) FlowSnapshots() []flow.Snapshot {
 
 // SCIONPathsForFlow returns all cached SCION paths and metadata for a flow.
 // The current path matches the runtime's existing selection strategy (paths[0]).
+// Blocked paths are listed last with BlockedUntil and BlockReason; a manual override
+// on a blocked path shows as stale while an unblocked path exists.
 // Policy-based selection will be wired through currentPathIndex when Path Policy merges.
 func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 	pathPool := device.scionPathPool()
@@ -902,10 +909,23 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		}
 	}
 
+	// Blocked paths are listed after the unblocked ones, so that the first entry is
+	// the path the data path uses (PathPool.Get leaves blocked paths out).
+	selectedPaths, blockInfo := orderBlockedLast(pathPool, selectedPaths)
+
 	currentIdx := device.currentPathIndex(flowID, selectedPaths)
+	if hasOverride && blockInfo[ofp].blocked && !blockInfo[selectedPaths[0].Fingerprint].blocked {
+		// The data path does not use a blocked override path; the override shows as stale.
+		currentIdx = 0
+	}
 	dtos := make([]FlowPathDTO, 0, len(selectedPaths))
 	for _, p := range selectedPaths {
-		dtos = append(dtos, pathToDTO(p))
+		dto := pathToDTO(p)
+		if b := blockInfo[p.Fingerprint]; b.blocked {
+			dto.BlockedUntil = b.until.Format(time.RFC3339)
+			dto.BlockReason = string(b.src)
+		}
+		dtos = append(dtos, dto)
 	}
 
 	var policyMode PolicyMode = PolicyNone
@@ -945,6 +965,35 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		OverrideFingerprint:   overrideFingerprint,
 		EffectiveFingerprint:  effectiveFingerprint,
 	}
+}
+
+// pathBlock is the block state of one path as reported by PathPool.BlockedUntil.
+type pathBlock struct {
+	blocked bool
+	until   time.Time
+	src     pathcache.BlockSource
+}
+
+// orderBlockedLast returns a copy of paths with blocked paths moved behind the unblocked
+// ones (each group keeps its order), and the block state per fingerprint. paths is not
+// modified. The map holds entries only for blocked paths.
+func orderBlockedLast(pool *pathcache.PathPool, paths []pathcache.CachedPath) (
+	[]pathcache.CachedPath, map[string]pathBlock,
+) {
+	info := make(map[string]pathBlock)
+	ordered := make([]pathcache.CachedPath, 0, len(paths))
+	var blocked []pathcache.CachedPath
+
+	for _, p := range paths {
+		if until, src, ok := pool.BlockedUntil(p.Fingerprint); ok {
+			info[p.Fingerprint] = pathBlock{blocked: true, until: until, src: src}
+			blocked = append(blocked, p)
+			continue
+		}
+		ordered = append(ordered, p)
+	}
+
+	return append(ordered, blocked...), info
 }
 
 // buildPacketInfo constructs a pathpolicy.PacketInfo from a flow snapshot

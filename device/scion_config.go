@@ -23,6 +23,9 @@ type ScionDeviceConfig struct {
 	LocalIPv6     netip.Addr
 	LogConfig     *scionlog.LogConfig
 	PolicyFile    string
+	// Failover controls path blocking after SCMP failure reports. The zero value
+	// enables it.
+	Failover FailoverConfig
 }
 
 type scionTopologyFile struct {
@@ -104,6 +107,7 @@ func ScionDeviceConfigFromEnv() ScionDeviceConfig {
 		ConfigDir:  configDir,
 		LogConfig:  &logCfg,
 		PolicyFile: policyFile,
+		Failover:   ParseFailoverDisable(os.Getenv("SCION_FAILOVER_DISABLE")),
 	}
 }
 
