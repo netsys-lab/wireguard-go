@@ -626,7 +626,14 @@ func (t *Translator) TranslateEgress(pktData []byte, hostIP net.IP, hostPort int
 // before. The TCP and UDP payload is not copied before serialization: it
 // points into pktData (parseEgressHeaders) or into gopacket's own copy of
 // pktData, neither of which is changed afterwards.
-func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc, overrideFP string) ([]byte, *net.UDPAddr, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc, overrideFP string) (out []byte, nextHop *net.UDPAddr, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, nextHop, err = nil, nil, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(pktData) < 40 {
 		return nil, nil, errors.New("packet too short for IPv6")
 	}
@@ -699,7 +706,7 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		return nil, nil, fmt.Errorf("path unavailable for dst IA: %w", err)
 	}
 
-	nextHop := selectedPath.UnderlayNextHop()
+	nextHop = selectedPath.UnderlayNextHop()
 
 	// TODO: NEEDS CHECKING
 	var dstHost net.IP
@@ -1013,7 +1020,14 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 // returned unchanged as pktData itself. tunIP is not used. The TCP payload is
 // not copied before serialization: it points into gopacket's own copy of
 // pktData, which is not changed afterwards.
-func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) (out []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, err = nil, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(pktData) == 0 {
 		return nil, fmt.Errorf("empty packet")
 	}
@@ -1462,7 +1476,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 		}
 
 	}
-	out := cloneBytes(buf.Bytes())
+	out = cloneBytes(buf.Bytes())
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no packet serialized for l4Type=%T src=%s dst=%s", l4Layer, src, dst)
 	}
@@ -1485,7 +1499,14 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 // Flow (exact reverse: B:b -> A:a). The result is a newly allocated slice.
 // The TCP payload is not copied before serialization: it points into
 // gopacket's own copy of pktData, which is not changed afterwards.
-func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Addr, localPort uint16, remoteAddr netip.Addr, remotePort uint16) ([]byte, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Addr, localPort uint16, remoteAddr netip.Addr, remotePort uint16) (out []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, err = nil, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(pktData) == 0 {
 		return nil, fmt.Errorf("empty packet")
 	}

@@ -3,6 +3,7 @@ package flow
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 )
 
@@ -59,7 +60,14 @@ func (m PacketMetadata) socketTuple() (uint8, Endpoint, Endpoint) {
 // TCP/UDP and IPv6 ICMPv6 (echo identifier used as port). Everything else
 // (ICMPv4, IPv6 extension headers, fragments) returns an error and no flow is
 // recorded for that packet.
-func ParsePacketMetadata(packet []byte) (PacketMetadata, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func ParsePacketMetadata(packet []byte) (meta PacketMetadata, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			meta, err = PacketMetadata{}, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(packet) < 1 {
 		return PacketMetadata{}, ErrTruncated
 	}
