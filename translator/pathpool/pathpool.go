@@ -113,6 +113,7 @@ type PathPool struct {
 	allBlockedWarned map[key]struct{}
 
 	closed    chan struct{}
+	closeOnce sync.Once
 	retriever PathRetriever
 
 	onRefresh RefreshCallback
@@ -371,8 +372,19 @@ func (pp *PathPool) cleanupLoop() {
 
 // Close stops the PathPool background loops.
 // All goroutines watching pp.closed should exit after this is called.
+// It is safe to call Close more than once.
 func (pp *PathPool) Close() {
-	close(pp.closed)
+	pp.closeOnce.Do(func() { close(pp.closed) })
+}
+
+// IsClosed reports whether Close has been called.
+func (pp *PathPool) IsClosed() bool {
+	select {
+	case <-pp.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 // WrapSnetPath converts an snet.Path into a CachedPath.

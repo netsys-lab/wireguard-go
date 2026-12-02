@@ -396,6 +396,11 @@ func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger, scionConfig
 
 // We want the Bootstrapping for SCION to happen through the tunnel, so we need to create the device before we fetch and use it to create translator.
 // So we need a Function for the device, that creates the translator and does all that afterwards, Would that be called from the main.go?
+//
+// InitSCION creates the SCION retriever, path pool and translator and publishes
+// them on the device. It does nothing if SCION is disabled. It fails before
+// creating anything if the device is closed or SCION is already initialized,
+// and closes the retriever and the path pool if it aborts after creating them.
 func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	if !scionConfig.Enabled {
 		device.scionLog.Infof(scionlog.ComponentInit, "SCION disabled")
@@ -405,6 +410,19 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	if scionConfig.ConfigDir == "" {
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: enabled but no config dir")
 		return fmt.Errorf("SCION init failed: enabled but no config dir")
+	}
+
+	// Fail fast before any SCION resources are created.
+	device.ipcMutex.RLock()
+	closed, initialized := device.isClosed(), device.scionTranslator() != nil
+	device.ipcMutex.RUnlock()
+	if closed {
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: device is closed")
+		return fmt.Errorf("SCION init failed: device is closed")
+	}
+	if initialized {
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: translator already initialized")
+		return fmt.Errorf("SCION init failed: translator already initialized")
 	}
 
 	// Apply Android-provided log configuration if present.
@@ -482,12 +500,14 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 
 	if device.isClosed() {
 		_ = retriever.Close()
+		pathPool.Close()
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: device is closed")
 		return fmt.Errorf("SCION init failed: device is closed")
 	}
 
 	if device.scionTranslator() != nil {
 		_ = retriever.Close()
+		pathPool.Close()
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: translator already initialized")
 		return fmt.Errorf("SCION init failed: translator already initialized")
 	}
@@ -616,6 +636,9 @@ func (device *Device) RemoveAllPeers() {
 	device.peers.keyMap = make(map[NoisePublicKey]*Peer)
 }
 
+// Close shuts the device down: it closes the TUN device, removes all peers,
+// stops the workers and closes the SCION retriever and path pool, if any.
+// Calling Close on an already closed device does nothing.
 func (device *Device) Close() {
 	device.state.Lock()
 	defer device.state.Unlock()
@@ -649,6 +672,10 @@ func (device *Device) Close() {
 			device.log.Verbosef("SCION connector close failed: %v", err)
 		}
 		device.scionRetriever = nil
+	}
+
+	if pp := device.scionPathPool(); pp != nil {
+		pp.Close()
 	}
 
 	device.log.Verbosef("Device closed")
