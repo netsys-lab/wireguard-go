@@ -2,6 +2,8 @@ package pathpolicy
 
 import (
 	"net"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -798,5 +800,91 @@ func TestEngineNilEngine(t *testing.T) {
 	result := engine.SelectPaths(PacketInfo{}, paths)
 	if len(result) != 1 {
 		t.Fatalf("nil engine should return paths unchanged, got %d", len(result))
+	}
+}
+
+// --- Policy Validation Tests ---
+
+func TestParsePolicyFileRejectsInvalid(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+		want string
+	}{
+		{
+			name: "destination without port brackets and bad IA",
+			json: `{"matchers": [{"destination": "1-x,10.0.0.1", "policy": "p"}],
+				"policies": {"p": {}}}`,
+			want: "matcher[0]: invalid destination",
+		},
+		{
+			name: "source with missing bracket",
+			json: `{"matchers": [{"source": "[1-64512,10.0.0.1", "policy": "p"}],
+				"policies": {"p": {}}}`,
+			want: "matcher[0]: invalid source",
+		},
+		{
+			name: "ACL rule without sign",
+			json: `{"policies": {"p": {"acl": ["1-64512#1"]}}}`,
+			want: `policy "p": invalid acl rule`,
+		},
+		{
+			name: "ACL rule with bad interface",
+			json: `{"policies": {"p": {"acl": ["+ 1-64512#x"]}}}`,
+			want: `policy "p": invalid acl rule`,
+		},
+		{
+			name: "sequence with bad token",
+			json: `{"policies": {"p": {"sequence": "1-64512#1 ("}}}`,
+			want: `policy "p": invalid sequence`,
+		},
+		{
+			name: "failover cycle",
+			json: `{"policies": {"a": {"failover": "b"}, "b": {"failover": "a"}}}`,
+			want: `policy "a": failover cycle a -> b -> a`,
+		},
+		{
+			name: "unknown protocol",
+			json: `{"matchers": [{"protocol": "icmp", "policy": "p"}],
+				"policies": {"p": {}}}`,
+			want: "matcher[0]: invalid protocol",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParsePolicyFile([]byte(tt.json))
+			if err == nil {
+				t.Fatalf("expected an error containing %q, got none", tt.want)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error %q does not contain %q", err.Error(), tt.want)
+			}
+		})
+	}
+}
+
+func TestParsePolicyFileAcceptsValidProtocols(t *testing.T) {
+	for _, proto := range []string{"tcp", "udp", "scmp", "TCP"} {
+		json := `{"matchers": [{"protocol": "` + proto + `", "policy": "p"}],
+			"policies": {"p": {}}}`
+		if _, err := ParsePolicyFile([]byte(json)); err != nil {
+			t.Errorf("protocol %q rejected: %v", proto, err)
+		}
+	}
+}
+
+func TestParsePolicyFileLoadsExamplePolicies(t *testing.T) {
+	files, err := filepath.Glob("../../testenvironment/policies/*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) == 0 {
+		t.Skip("no example policies found")
+	}
+	for _, f := range files {
+		if _, err := LoadPolicyFile(f); err != nil {
+			t.Errorf("example policy %s rejected: %v", f, err)
+		}
 	}
 }

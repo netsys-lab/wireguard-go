@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 )
 
 // PolicyFile is the top-level JSON structure of a scitra-policy.json file.
@@ -104,11 +105,17 @@ func ParsePolicyFile(data []byte) (*PolicyFile, error) {
 		return nil, fmt.Errorf("validate policy references: %w", err)
 	}
 
+	// Validate matcher addresses, protocols, ACL rules and sequences.
+	if err := pf.validateSyntax(); err != nil {
+		return nil, fmt.Errorf("validate policy syntax: %w", err)
+	}
+
 	return &pf, nil
 }
 
-// validateReferences ensures extends and failover only reference policies
-// that precede the referencing policy in document order.
+// validateReferences ensures extends only references policies that precede the
+// referencing policy in document order, that failover references an existing
+// policy, and that no failover chain forms a cycle.
 func (pf *PolicyFile) validateReferences() error {
 	seen := map[string]bool{}
 
@@ -131,6 +138,72 @@ func (pf *PolicyFile) validateReferences() error {
 		}
 
 		seen[name] = true
+	}
+
+	return pf.validateFailoverCycles()
+}
+
+// validateFailoverCycles follows the failover chain of every policy in
+// document order and returns an error naming the chain (for example
+// "a -> b -> a") for the first policy whose chain revisits a policy. Failover
+// targets must already be known to exist.
+func (pf *PolicyFile) validateFailoverCycles() error {
+	for _, name := range pf.policyOrder {
+		visited := map[string]bool{name: true}
+		chain := []string{name}
+
+		cur := pf.Policies[name]
+		for cur != nil && cur.Failover != "" {
+			chain = append(chain, cur.Failover)
+			if visited[cur.Failover] {
+				return fmt.Errorf("policy %q: failover cycle %s", name, strings.Join(chain, " -> "))
+			}
+			visited[cur.Failover] = true
+			cur = pf.Policies[cur.Failover]
+		}
+	}
+
+	return nil
+}
+
+// validateSyntax checks the syntax of every matcher (destination, source and
+// protocol) and of every policy (ACL rules and sequence). Empty values are
+// accepted. Protocol must be "tcp", "udp" or "scmp" (case-insensitive). The
+// first problem is returned, with the matcher index or policy name.
+func (pf *PolicyFile) validateSyntax() error {
+	for i, m := range pf.Matchers {
+		if _, err := parseSCIONAddr(m.Destination); err != nil {
+			return fmt.Errorf("matcher[%d]: invalid destination %q: %w", i, m.Destination, err)
+		}
+		if _, err := parseSCIONAddr(m.Source); err != nil {
+			return fmt.Errorf("matcher[%d]: invalid source %q: %w", i, m.Source, err)
+		}
+		switch strings.ToLower(m.Protocol) {
+		case "", "tcp", "udp", "scmp":
+		default:
+			return fmt.Errorf("matcher[%d]: invalid protocol %q: want tcp, udp or scmp",
+				i, m.Protocol)
+		}
+	}
+
+	for _, name := range pf.policyOrder {
+		p, ok := pf.Policies[name]
+		if !ok || p == nil {
+			continue
+		}
+		for j, rule := range p.ACL {
+			if strings.TrimSpace(rule) == "" {
+				continue
+			}
+			if _, err := parseACLRule(rule); err != nil {
+				return fmt.Errorf("policy %q: invalid acl rule[%d] %q: %w", name, j, rule, err)
+			}
+		}
+		if p.Sequence != "" {
+			if _, err := parseSequence(p.Sequence); err != nil {
+				return fmt.Errorf("policy %q: invalid sequence %q: %w", name, p.Sequence, err)
+			}
+		}
 	}
 
 	return nil
