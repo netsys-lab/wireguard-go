@@ -3,7 +3,6 @@ module golang.zx2c4.com/wireguard
 go 1.26.4
 
 require (
-	github.com/google/gopacket v1.1.19
 	github.com/gopacket/gopacket v1.7.2
 	github.com/prometheus/client_golang v1.22.0
 	github.com/scionproto/scion v0.15.2
