@@ -535,25 +535,7 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 		translator.SetPolicyEngine(policyEngine)
 	}
 
-	translator.SetPathOverrideResolver(func(pkt []byte, srcIA, dstIA addr.IA) string {
-		if device.flowManager == nil {
-			return ""
-		}
-		md, err := flow.ParsePacketMetadata(pkt)
-		if err != nil {
-			return ""
-		}
-		snap, ok := device.flowManager.GetByMetadata(md)
-		if !ok {
-			return ""
-		}
-		device.flowOverrideMu.RLock()
-		defer device.flowOverrideMu.RUnlock()
-		if device.flowOverrides == nil {
-			return ""
-		}
-		return device.flowOverrides[snap.ID]
-	})
+	translator.SetPathOverrideResolver(device.resolvePathOverride)
 
 	device.scionRetriever = retriever
 	failoverCfg := scionConfig.Failover
@@ -1376,4 +1358,28 @@ func formatUDPAddr(a *net.UDPAddr) string {
 		return ""
 	}
 	return a.String()
+}
+
+// resolvePathOverride returns the path fingerprint set through SetFlowPathOverride for the flow
+// that the IP packet pkt belongs to. It returns "" when there is no flow manager, when the packet
+// metadata cannot be parsed, when no known flow matches or when the flow has no override. The
+// IA arguments are unused.
+func (device *Device) resolvePathOverride(pkt []byte, srcIA, dstIA addr.IA) string {
+	if device.flowManager == nil {
+		return ""
+	}
+	md, err := flow.ParsePacketMetadata(pkt)
+	if err != nil {
+		return ""
+	}
+	snap, ok := device.flowManager.GetByMetadata(md)
+	if !ok {
+		return ""
+	}
+	device.flowOverrideMu.RLock()
+	defer device.flowOverrideMu.RUnlock()
+	if device.flowOverrides == nil {
+		return ""
+	}
+	return device.flowOverrides[snap.ID]
 }
