@@ -6,6 +6,7 @@
 package device
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -1054,12 +1055,60 @@ func protocolName(p uint8) string {
 	}
 }
 
+// Errors returned by SetFlowPathOverride. Their texts are the codes the
+// frontend receives, so they contain no quotes or other decoration.
+var (
+	ErrOverrideFlowNotFound       = errors.New("flow_not_found")
+	ErrOverrideNotSCION           = errors.New("not_scion_flow")
+	ErrOverrideNotMapped          = errors.New("not_mapped_flow")
+	ErrOverrideNoSCIONState       = errors.New("scion_state_unavailable")
+	ErrOverrideUnknownFingerprint = errors.New("unknown_fingerprint")
+	ErrOverrideNotRunning         = errors.New("tunnel_not_running")
+)
+
 // SetFlowPathOverride sets a manual override for a flow to use the path
 // identified by the given fingerprint. The override persists until explicitly
 // cleared with ClearFlowPathOverride.
+//
+// It is stored only if the flow exists, uses SCION egress, is a mapped SCION
+// flow with a remembered IA pair, and the fingerprint is in the path cache for
+// that IA pair. Checks run in this order: empty fingerprint ("empty
+// fingerprint"), missing flow manager or path pool (ErrOverrideNotRunning),
+// unknown flow (ErrOverrideFlowNotFound), non-SCION egress
+// (ErrOverrideNotSCION), non-mapped traffic class (ErrOverrideNotMapped),
+// missing IA state (ErrOverrideNoSCIONState), unknown fingerprint
+// (ErrOverrideUnknownFingerprint).
 func (device *Device) SetFlowPathOverride(flowID flow.ID, fingerprint string) error {
 	if fingerprint == "" {
 		return fmt.Errorf("empty fingerprint")
+	}
+	pool := device.scionPathPool()
+	if device.flowManager == nil || pool == nil {
+		return ErrOverrideNotRunning
+	}
+	snap, ok := device.flowManager.GetByID(flowID)
+	if !ok {
+		return ErrOverrideFlowNotFound
+	}
+	if snap.EgressKind != flow.EgressSCION {
+		return ErrOverrideNotSCION
+	}
+	if snap.TrafficClass != flow.ClassMappedSCION {
+		return ErrOverrideNotMapped
+	}
+	state, ok := device.getSCIONEgress(flowID)
+	if !ok {
+		return ErrOverrideNoSCIONState
+	}
+	known := false
+	for _, cp := range pool.GetCached(state.SrcIA, state.DstIA) {
+		if cp.Fingerprint == fingerprint {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return ErrOverrideUnknownFingerprint
 	}
 	device.flowOverrideMu.Lock()
 	defer device.flowOverrideMu.Unlock()
