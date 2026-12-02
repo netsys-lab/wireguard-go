@@ -619,20 +619,32 @@ func (t *Translator) TranslateEgress(pktData []byte, hostIP net.IP, hostPort int
 // underlay next hop. The path comes from getPath if it is not nil, otherwise
 // from the path pool, using overrideFP (or the override resolver if
 // overrideFP is empty) to pick a specific path. pktData is not changed. Port
-// rules are as described for TranslateEgress. The TCP and UDP payload is not
-// copied before serialization: it points into gopacket's own copy of pktData,
-// which is not changed afterwards.
+// rules are as described for TranslateEgress. A plain IPv6 packet with TCP
+// or UDP right after the base header is read by parseEgressHeaders without
+// gopacket; every other packet (extension headers, ICMPv6, malformed
+// headers, see parseEgressHeaders) is decoded by gopacket.NewPacket as
+// before. The TCP and UDP payload is not copied before serialization: it
+// points into pktData (parseEgressHeaders) or into gopacket's own copy of
+// pktData, neither of which is changed afterwards.
 func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc, overrideFP string) ([]byte, *net.UDPAddr, error) {
 	if len(pktData) < 40 {
 		return nil, nil, errors.New("packet too short for IPv6")
 	}
 
-	packet := gopacket.NewPacket(pktData, layers.LayerTypeIPv6, gopacket.Default)
-	ip6Layer := packet.Layer(layers.LayerTypeIPv6)
-	if ip6Layer == nil {
-		return nil, nil, errors.New("not an IPv6 packet")
+	// fast is true if parseEgressHeaders read the headers; packet is then nil.
+	hdrs, fast := parseEgressHeaders(pktData)
+	var packet gopacket.Packet
+	var ip6 *layers.IPv6
+	if fast {
+		ip6 = &hdrs.ip6
+	} else {
+		packet = gopacket.NewPacket(pktData, layers.LayerTypeIPv6, gopacket.Default)
+		ip6Layer := packet.Layer(layers.LayerTypeIPv6)
+		if ip6Layer == nil {
+			return nil, nil, errors.New("not an IPv6 packet")
+		}
+		ip6 = ip6Layer.(*layers.IPv6)
 	}
-	ip6 := ip6Layer.(*layers.IPv6)
 
 	var innerDstPort uint16
 	var hasInnerDstPort bool
@@ -731,11 +743,24 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 
 	switch nextHeader {
 	case layers.IPProtocolUDP:
-		udpLayer := packet.Layer(layers.LayerTypeUDP)
-		if udpLayer == nil {
-			return nil, nil, errors.New("udp layer missing")
+		var udp *layers.UDP
+		// No copy: the payload points into pktData (fast) or into the
+		// packet's own copy of pktData (gopacket.Default); nothing changes
+		// either before it is serialized.
+		var l4Payload []byte
+		if fast {
+			udp = &hdrs.udp
+			l4Payload = hdrs.payload
+		} else {
+			udpLayer := packet.Layer(layers.LayerTypeUDP)
+			if udpLayer == nil {
+				return nil, nil, errors.New("udp layer missing")
+			}
+			udp = udpLayer.(*layers.UDP)
+			if app := packet.ApplicationLayer(); app != nil {
+				l4Payload = app.Payload()
+			}
 		}
-		udp := udpLayer.(*layers.UDP)
 		l4nextHeader = slayers.L4UDP
 
 		// Build a *fresh* UDP for the inner packet (to avoid sharing state)
@@ -751,14 +776,6 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		hasInnerDstPort = true
 		outerSrcPort = uint16(udp.SrcPort)
 
-		// --- FIX: Extract correct payload ---
-		// No copy: the payload points into the packet's own copy of pktData
-		// (gopacket.Default), which nothing changes before it is serialized.
-		var l4Payload []byte
-		if app := packet.ApplicationLayer(); app != nil {
-			l4Payload = app.Payload()
-		}
-
 		err = buildSCIONPacketInto(scionBuf,
 			localISD, localASN, dstISD, dstASN,
 			srcHost, dstHost,
@@ -772,12 +789,25 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		}
 
 	case layers.IPProtocolTCP:
-		tcpLayer := packet.Layer(layers.LayerTypeTCP)
-		if tcpLayer == nil {
-			return nil, nil, errors.New("tcp layer missing")
+		var tcp *layers.TCP
+		// No copy: the payload points into pktData (fast) or into the
+		// packet's own copy of pktData (gopacket.Default); nothing changes
+		// either before it is serialized.
+		var l4Payload []byte
+		if fast {
+			tcp = &hdrs.tcp
+			tcp.Options = fastTCPOptions(hdrs.tcpOptions)
+			l4Payload = hdrs.payload
+		} else {
+			tcpLayer := packet.Layer(layers.LayerTypeTCP)
+			if tcpLayer == nil {
+				return nil, nil, errors.New("tcp layer missing")
+			}
+			tcp = tcpLayer.(*layers.TCP)
+			if app := packet.ApplicationLayer(); app != nil {
+				l4Payload = app.Payload()
+			}
 		}
-
-		tcp := tcpLayer.(*layers.TCP)
 		l4nextHeader = slayers.L4TCP
 
 		//SrcPort = int(tcp.SrcPort)
@@ -816,13 +846,6 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 			}
 		}
 
-		// No copy: the payload points into the packet's own copy of pktData
-		// (gopacket.Default), which nothing changes before it is serialized.
-		var l4Payload []byte
-		if app := packet.ApplicationLayer(); app != nil {
-			l4Payload = app.Payload()
-		}
-
 		err = buildSCIONPacketInto(scionBuf,
 			localISD, localASN, dstISD, dstASN,
 			srcHost, dstHost,
@@ -836,6 +859,7 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		}
 
 	case layers.IPProtocolICMPv6: // 58
+		// parseEgressHeaders never accepts ICMPv6, so packet is set here.
 		icmpLayer := packet.Layer(layers.LayerTypeICMPv6)
 		if icmpLayer == nil {
 			return nil, nil, errors.New("ICMPv6 layer missing")
