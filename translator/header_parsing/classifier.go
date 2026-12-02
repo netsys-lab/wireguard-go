@@ -8,23 +8,6 @@ const (
 	ClassNativeSCION uint8 = 2
 )
 
-// nativeSCIONPorts is the explicit accepted SCION transport port set.
-// Initially only DefaultSCIONEndhostPort (30041); structure allows growth.
-var nativeSCIONPorts = []uint16{
-	DefaultSCIONEndhostPort,
-}
-
-// isNativeSCIONPort reports whether port is in nativeSCIONPorts.
-// NOTE: currently not used by the classifier itself.
-func isNativeSCIONPort(port uint16) bool {
-	for _, p := range nativeSCIONPorts {
-		if p == port {
-			return true
-		}
-	}
-	return false
-}
-
 // translatedIngressPorts is the no-flow fallback translate allow-list.
 // Initially 8000 as per spec; MISS on this port -> stateless translate.
 var translatedIngressPorts = []uint16{

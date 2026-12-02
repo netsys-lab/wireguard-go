@@ -652,16 +652,8 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 	// Preserve the IPv6 Flow Label as SCION FlowID
 	flowID := uint32(ip6.FlowLabel)
 
-	//Dummy FlowID for now
-	//flowID := uint32(0x86c8b) // Für IPv4
-	//flowID := uint32(0x71d6d) // Für IPv6
-
 	//Preserve Traffic Class
 	tc := ip6.TrafficClass
-
-	// Init Port variable
-	var DstPort int
-	var _ = DstPort // suppress unused var warning (DstPort used in other code paths)
 
 	// Outer UDP source port. Defaults to the well-known SCION end-host/
 	// dispatcher port, which is used for SCMP/ICMPv6 traffic that carries no
@@ -770,7 +762,6 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		}
 
 		//SrcPort = int(udp.SrcPort)
-		DstPort = int(udp.DstPort)
 
 		innerDstPort = uint16(udp.DstPort)
 		hasInnerDstPort = true
@@ -811,7 +802,6 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		l4nextHeader = slayers.L4TCP
 
 		//SrcPort = int(tcp.SrcPort)
-		DstPort = int(tcp.DstPort)
 
 		innerDstPort = uint16(tcp.DstPort)
 		hasInnerDstPort = true
