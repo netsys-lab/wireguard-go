@@ -3,11 +3,14 @@ package header_parsing
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -2548,5 +2551,128 @@ func TestTranslateIngressUDPNonSCIONDocumentsAmbiguity(t *testing.T) {
 				t.Errorf("expected error for non-SCION UDP, got nil")
 			}
 		})
+	}
+}
+
+// refChecksum16 is a plain RFC 1071 checksum over data, kept independent of
+// the code under test.
+func refChecksum16(data []byte) uint16 {
+	var sum uint64
+	for i := 0; i+1 < len(data); i += 2 {
+		sum += uint64(data[i])<<8 | uint64(data[i+1])
+	}
+	if len(data)%2 == 1 {
+		sum += uint64(data[len(data)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+// TestChecksum16Streaming checks that checksum16State gives the same result
+// as checksum16 over the whole buffer for any split into pieces, including
+// pieces of odd length, and checks the example from RFC 1071.
+func TestChecksum16Streaming(t *testing.T) {
+	// RFC 1071, section 3: the ones-complement sum of these bytes is 0xddf2.
+	rfc := []byte{0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7}
+	if got, want := checksum16(rfc), ^uint16(0xddf2); got != want {
+		t.Fatalf("checksum16(RFC 1071 example) = %#04x, want %#04x", got, want)
+	}
+	for split := 1; split < len(rfc); split++ {
+		var c checksum16State
+		c.write(rfc[:split])
+		c.write(rfc[split:])
+		if got, want := c.sum(), ^uint16(0xddf2); got != want {
+			t.Fatalf("split at %d: %#04x, want %#04x", split, got, want)
+		}
+	}
+	if got := checksum16(nil); got != 0xffff {
+		t.Fatalf("checksum16(nil) = %#04x, want 0xffff", got)
+	}
+	// Odd length: the last byte is padded with a zero byte.
+	if got, want := checksum16([]byte{0x12, 0x34, 0x56}), ^uint16(0x1234+0x5600); got != want {
+		t.Fatalf("checksum16(odd) = %#04x, want %#04x", got, want)
+	}
+
+	rng := rand.New(rand.NewPCG(1071, 1624))
+	for i := 0; i < 200; i++ {
+		data := make([]byte, rng.IntN(1501))
+		for j := range data {
+			data[j] = byte(rng.Uint32())
+		}
+		whole := checksum16(data)
+		if ref := refChecksum16(data); whole != ref {
+			t.Fatalf("buffer %d (len %d): checksum16 %#04x, reference %#04x",
+				i, len(data), whole, ref)
+		}
+		for pieces := 1; pieces <= 4; pieces++ {
+			cuts := make([]int, 0, pieces+1)
+			cuts = append(cuts, 0)
+			for k := 1; k < pieces; k++ {
+				cuts = append(cuts, rng.IntN(len(data)+1))
+			}
+			cuts = append(cuts, len(data))
+			slices.Sort(cuts)
+			var c checksum16State
+			for k := 0; k+1 < len(cuts); k++ {
+				c.write(data[cuts[k]:cuts[k+1]])
+			}
+			if got := c.sum(); got != whole {
+				t.Fatalf("buffer %d (len %d), cuts %v: %#04x, want %#04x",
+					i, len(data), cuts, got, whole)
+			}
+		}
+	}
+}
+
+// TestWriteSCIONPseudoHeader checks the pseudo header bytes for IPv4 and IPv6
+// hosts against fixed values and buildSCIONPseudoHeader, and the error for a
+// buffer that is too short.
+func TestWriteSCIONPseudoHeader(t *testing.T) {
+	srcIA := mustIA(t, 1, 64496)
+	dstIA := mustIA(t, 2, 64497)
+	ias := "00020000" + "0000fbf1" + "00010000" + "0000fbf0"
+	cases := []struct {
+		name     string
+		src, dst string
+		next     slayers.L4ProtocolType
+		wantHex  string
+	}{
+		{"ipv4", "10.44.25.1", "10.30.34.100", slayers.L4TCP,
+			ias + "0a1e2264" + "0a2c1901" + "00000123" + "00000006"},
+		{"ipv6", "fd42:42:42::70", "fc00:10fb:f000::ffff:a1e:2264", slayers.L4SCMP,
+			ias + "fc0010fbf00000000000ffff0a1e2264" + "fd420042004200000000000000000070" +
+				"00000123" + "000000ca"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src, dst := mustParseIP(t, tc.src), mustParseIP(t, tc.dst)
+			var out [scionPseudoHeaderMaxLen]byte
+			n, err := writeSCIONPseudoHeader(out[:], srcIA, dstIA, src, dst, 0x0123, tc.next)
+			if err != nil {
+				t.Fatalf("writeSCIONPseudoHeader: %v", err)
+			}
+			if got := hex.EncodeToString(out[:n]); got != tc.wantHex {
+				t.Fatalf("bytes\n got %s\nwant %s", got, tc.wantHex)
+			}
+			built, err := buildSCIONPseudoHeader(srcIA, dstIA, src, dst, 0x0123, tc.next)
+			if err != nil {
+				t.Fatalf("buildSCIONPseudoHeader: %v", err)
+			}
+			if !bytes.Equal(built, out[:n]) {
+				t.Fatalf("buildSCIONPseudoHeader differs: %x vs %x", built, out[:n])
+			}
+			short := make([]byte, n-1)
+			if _, err := writeSCIONPseudoHeader(short, srcIA, dstIA, src, dst, 0x0123,
+				tc.next); err == nil {
+				t.Fatalf("expected an error for a buffer of %d bytes", len(short))
+			}
+		})
+	}
+	var out [scionPseudoHeaderMaxLen]byte
+	if _, err := writeSCIONPseudoHeader(out[:], srcIA, dstIA, nil, nil, 0,
+		slayers.L4UDP); err == nil {
+		t.Fatal("expected an error for missing host addresses")
 	}
 }

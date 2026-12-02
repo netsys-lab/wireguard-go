@@ -186,6 +186,8 @@ The mode is recorded as `mode=` in `meta.txt`.
 | `benchmarks.txt` | the console output, unchanged |
 | `latency.tsv`, `bulk.tsv`, `load.tsv`, `iperf.tsv` | one line per single measurement |
 | `iperf-<target>-<mode>-<run>.json` | iperf3 output, unchanged |
+| `cpu.tsv` | one line per cost run: target, process, rate, seconds, megabit sent, utime and stime before and after (clock ticks), `cpu_ms`, `cpu_ms_per_mbit` |
+| `iperf-<target>-cost-<run>.json` | iperf3 output of the cost runs |
 | `summary.tsv` | per metric and target: median, min, max, number of measurements, successful ones |
 | `go-bench.txt` | output of `go test -bench`, unchanged (from `run_go_benchmarks.sh`) |
 
@@ -214,9 +216,48 @@ costs when it also runs in the client.
 | `load_rps` | 200 requests, 10 in parallel | higher |
 | `iperf_tcp_up_mbps`, `iperf_tcp_down_mbps` | iperf3 TCP, 3 × 10 s per direction | higher |
 | `iperf_udp_mbps` | iperf3 UDP, one run – diagnostic only, also loses packets on plain IP | – |
+| `cpu_ms_per_mbit` | CPU milliseconds (user + system, read from `/proc/<pid>/stat` before and after) of the translator process per megabit sent: iperf3 TCP upload at a fixed rate (`BENCH_COST_RATE`, default `10M`) for `BENCH_COST_SECONDS` (default 20), 3 runs. The process is `wireguard-go` for `wg-plain` and `client`, the Scitra-TUN of the client in `--scitra-client` mode, or the reference Scitra-TUN for `scitra`. Independent of the SCION path limit | lower |
 
 Go micro-benchmarks (`go-bench.txt`): `BenchmarkTranslateEgress…`/`BenchmarkTranslateIngress…` (our translator without the
 environment), plus the upstream WireGuard benchmarks in `device/` and the flow manager in `flow/`.
+
+### Cost per megabit
+
+Throughput over SCION is capped by the border routers and namespaces (about 25 Mbit/s in the small topology), so a faster
+translator hardly shows in Mbit/s. `cpu_ms_per_mbit` removes that limit: all targets send at the same fixed rate (10 Mbit/s, below
+the cap), and the CPU time of the translator process is divided by the megabits sent. Smaller is better. The rate must be reached
+(the run prints a warning if the megabits sent are more than 5 % off rate × seconds); lower `BENCH_COST_RATE` otherwise.
+With `LOG_LEVEL=error` all Scitra-TUN instances also log only errors (`SCITRA_LOG_LEVEL`, otherwise `debug`), so both
+translators pay the same logging cost.
+
+`wg-plain` is the same `wireguard-go` process carrying plain IPv4, so it contains WireGuard but no translation. The pure
+translation cost of our translator is therefore `client − wg-plain`, the row `cpu_translation_ms_per_mbit` in `overview.tsv`;
+Scitra-TUN translates without WireGuard, so its `cpu_ms_per_mbit` (column `scitra-client`) is the comparable value, and
+`vs_scitra_client` is our cost as a share of it (over 100 % = we need more CPU). The runs need the process ids written by
+the environment (`wg-client.pid`, `client-scitra.pid`, `reference-scitra.pid` in `.runtime/state/`); a target without a PID
+file is skipped with a note. Use the whole set (`run_reference_benchmarks.sh`) to get all rows.
+
+SCION keeps building paths for a while after `up`, which loads the machine (measured: 43–49 % idle instead of about 70 %).
+`run_reference_benchmarks.sh` therefore waits `BENCH_SETTLE_SECONDS` (default 120) after each `up`.
+
+### Same-AS target (`--same-as`)
+
+The border routers cap both translators at about 25 Mbit/s in the small topology, which hides their real limits. With
+`--same-as` (also for `run_reference_benchmarks.sh`) the benchmark additionally measures against the reference Scitra-TUN in
+`Server`. It has an address in the **source AS** (`10.0.0.100`, mapped to an IPv6 address; an iperf3 server listens there), so
+our translator uses the empty path and sends directly to the host: no border router, no path lookup, no path switch.
+
+```bash
+./run_benchmarks.sh --mode full --same-as --out ../bench-runs/<name>
+./run_reference_benchmarks.sh --same-as --out ../bench-runs/<name>
+```
+
+It adds the targets `client-same-as` (our translator) and `scitra-client-same-as` (Scitra-TUN in the client) and the metrics
+`iperf_tcp_up_mbps_same_as`, `iperf_tcp_down_mbps_same_as` and `cpu_ms_per_mbit_same_as` (rows of the same names in
+`overview.tsv`, with `vs_scitra_client` as usual). Limits: SCION path selection, path switching and the border routers are not
+exercised; Scitra-TUN in the client runs without WireGuard, our client with it, so the comparison is only fair together with
+`wg_cost`. Without `--same-as` nothing changes. `up --scitra-client` now also starts the reference Scitra-TUN in `Server`
+(needed as the target) and adds a route to its address in `Client`.
 
 ### Compare
 

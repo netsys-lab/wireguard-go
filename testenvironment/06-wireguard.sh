@@ -25,6 +25,8 @@ kill_iface() {
         ip netns exec "$ns" ip link del "$iface" 2>/dev/null || true
     fi
     rm -f "/var/run/wireguard/$iface.sock"
+    [[ "$iface" == "$WG_CLIENT_IFACE" ]] && rm -f "$WG_CLIENT_PID_FILE"
+    return 0
 }
 
 latest_handshake_epoch() {
@@ -111,6 +113,8 @@ start_client() {
         $policy_export
         exec '$BIN_DIR/wireguard-go' --foreground '$WG_CLIENT_IFACE' >> '$LOGS_DIR/wg-client.log' 2>&1
     " &
+    # ip netns exec and bash -c ... exec replace themselves, so this is the id of wireguard-go.
+    echo $! > "$WG_CLIENT_PID_FILE"
     wait_for 15 "wg-client interface" "ip netns exec '$CLIENT_NS' ip link show '$WG_CLIENT_IFACE'"
     wait_socket "$WG_CLIENT_IFACE" || { log_error "wg-client UAPI socket missing"; return 1; }
 
