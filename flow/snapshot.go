@@ -48,6 +48,12 @@ func (s Snapshot) ProtocolName() string {
 		return "TCP"
 	case ProtocolUDP:
 		return "UDP"
+	case ProtocolICMPv4:
+		return "ICMPv4"
+	case ProtocolICMPv6:
+		return "ICMPv6"
+	case ProtocolSCMP:
+		return "SCMP"
 	default:
 		return "unknown"
 	}

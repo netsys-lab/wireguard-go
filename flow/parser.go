@@ -7,10 +7,11 @@ import (
 )
 
 const (
+	ProtocolICMPv4 = 1
 	ProtocolTCP    = 6
 	ProtocolUDP    = 17
 	ProtocolICMPv6 = 58
-	ProtocolSCMP   = 1 // SCION SCMP informational, used for native SCION flows
+	ProtocolSCMP   = 202 // SCION L4 protocol number of SCMP, used for native SCION flows
 )
 
 var (
@@ -75,8 +76,9 @@ func ParsePacketMetadata(packet []byte) (PacketMetadata, error) {
 }
 
 // parseIPv4 parses an IPv4 header plus the first 4 bytes of the TCP/UDP header
-// (source and destination port). Non-initial fragments and protocols other
-// than TCP/UDP are rejected.
+// (source and destination port). For ICMPv4 it uses the echo identifier as both
+// ports (0 for other ICMP types), so request and reply share one flow.
+// Non-initial fragments and protocols other than TCP/UDP/ICMPv4 are rejected.
 func parseIPv4(packet []byte) (PacketMetadata, error) {
 	if len(packet) < 20 {
 		return PacketMetadata{}, ErrTruncated
@@ -99,6 +101,22 @@ func parseIPv4(packet []byte) (PacketMetadata, error) {
 	}
 
 	protocol := packet[9]
+
+	if protocol == ProtocolICMPv4 {
+		if ihl+8 > len(packet) {
+			return PacketMetadata{}, ErrTruncated
+		}
+		var identifier uint16
+		if icmpType := packet[ihl]; icmpType == 8 || icmpType == 0 { // Echo Request/Reply
+			identifier = binary.BigEndian.Uint16(packet[ihl+4 : ihl+6])
+		}
+		return PacketMetadata{
+			IPVersion:   4,
+			Protocol:    ProtocolICMPv4,
+			Source:      Endpoint{Addr: netip.AddrFrom4([4]byte(packet[12:16])), Port: identifier},
+			Destination: Endpoint{Addr: netip.AddrFrom4([4]byte(packet[16:20])), Port: identifier},
+		}, nil
+	}
 
 	if protocol != ProtocolTCP && protocol != ProtocolUDP {
 		return PacketMetadata{}, ErrUnsupportedProto
