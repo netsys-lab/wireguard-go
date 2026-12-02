@@ -69,10 +69,28 @@ type trcID struct {
 //	https://bootstrap.example.org:443
 //	bootstrap.example.org:8042
 //	http://10.0.0.1:8042
+//
+// BootstrapFetch uses the strict default Options: http:// addresses and
+// certificates that do not verify are rejected. Use FetchWithOptions to allow
+// them.
 func BootstrapFetch(ctx context.Context, baseURL, configDir string) error {
+	return FetchWithOptions(ctx, baseURL, configDir, Options{})
+}
+
+// fetchTimeout bounds each HTTP request of a bootstrap download.
+const fetchTimeout = 8 * time.Second
+
+// FetchWithOptions works like BootstrapFetch, with the trust rules of opts. An
+// http:// address without opts.AllowHTTP returns ErrHTTPNotAllowed before any
+// request; a rejected server certificate returns an *UntrustedCertificateError
+// (wrapped). Both can be detected with errors.Is / errors.As.
+func FetchWithOptions(ctx context.Context, baseURL, configDir string, opts Options) error {
 	u, err := normalizeBaseURL(baseURL)
 	if err != nil {
 		return err
+	}
+	if u.Scheme == "http" && !opts.AllowHTTP {
+		return fmt.Errorf("bootstrap address %s: %w", u.Redacted(), ErrHTTPNotAllowed)
 	}
 	base := u.String()
 
@@ -81,9 +99,7 @@ func BootstrapFetch(ctx context.Context, baseURL, configDir string) error {
 		return fmt.Errorf("mkdir config dir: %w", err)
 	}
 
-	client := &http.Client{
-		Timeout: 8 * time.Second, // keep small; you can tune
-	}
+	client := newHTTPClient(opts)
 
 	// 1) topology.json
 	topoBytes, err := httpGet(ctx, client, base+"/topology", "application/json", maxTopologyBytes)

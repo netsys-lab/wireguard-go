@@ -19,7 +19,7 @@ func TestBootstrapFetchRejectsOversizedTopology(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := BootstrapFetch(context.Background(), srv.URL, t.TempDir())
+	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), Options{AllowHTTP: true})
 	if err == nil {
 		t.Fatal("expected an error for an oversized topology, got nil")
 	}
@@ -45,7 +45,8 @@ func TestBootstrapFetchSmallResponses(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	if err := BootstrapFetch(context.Background(), srv.URL, dir); err != nil {
+	opts := Options{AllowHTTP: true}
+	if err := FetchWithOptions(context.Background(), srv.URL, dir, opts); err != nil {
 		t.Fatalf("BootstrapFetch: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "topology.json"))
@@ -118,7 +119,8 @@ func TestBootstrapFetchWritesFiles(t *testing.T) {
 	defer srv.Close()
 
 	dir := t.TempDir()
-	if err := BootstrapFetch(context.Background(), srv.URL, dir); err != nil {
+	opts := Options{AllowHTTP: true}
+	if err := FetchWithOptions(context.Background(), srv.URL, dir, opts); err != nil {
 		t.Fatalf("BootstrapFetch: %v", err)
 	}
 	for path, want := range map[string]string{
@@ -142,7 +144,7 @@ func TestBootstrapFetchHTTPError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := BootstrapFetch(context.Background(), srv.URL, t.TempDir())
+	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), Options{AllowHTTP: true})
 	if err == nil || !strings.Contains(err.Error(), "http 500") {
 		t.Fatalf("error = %v, want containing %q", err, "http 500")
 	}
@@ -156,7 +158,7 @@ func TestBootstrapFetchWrongContentType(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := BootstrapFetch(context.Background(), srv.URL, t.TempDir())
+	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), Options{AllowHTTP: true})
 	if err == nil || !strings.Contains(err.Error(), "unexpected content-type") {
 		t.Fatalf("error = %v, want containing %q", err, "unexpected content-type")
 	}

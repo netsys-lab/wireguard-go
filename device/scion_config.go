@@ -12,6 +12,7 @@ import (
 
 	"github.com/scionproto/scion/pkg/addr"
 	"golang.zx2c4.com/wireguard/scionlog"
+	bootstrap "golang.zx2c4.com/wireguard/translator/bootstrap"
 	"golang.zx2c4.com/wireguard/translator/header_parsing"
 )
 
@@ -26,6 +27,9 @@ type ScionDeviceConfig struct {
 	// Failover controls path blocking after SCMP failure reports. The zero value
 	// enables it.
 	Failover FailoverConfig
+	// Bootstrap holds the trust rules for the bootstrap server. The zero value
+	// is strict: https only, with a certificate that verifies normally.
+	Bootstrap bootstrap.Options
 }
 
 type scionTopologyFile struct {
@@ -108,6 +112,7 @@ func ScionDeviceConfigFromEnv() ScionDeviceConfig {
 		LogConfig:  &logCfg,
 		PolicyFile: policyFile,
 		Failover:   ParseFailoverDisable(os.Getenv("SCION_FAILOVER_DISABLE")),
+		Bootstrap:  bootstrapOptionsFromEnv(),
 	}
 }
 
@@ -183,4 +188,19 @@ func loadDispatchedPortsFromTopology(configDir string) (header_parsing.DispatchP
 	}
 
 	return dispatchedPorts, nil
+}
+
+// bootstrapOptionsFromEnv reads the bootstrap trust rules for the command-line
+// client: SCION_BOOTSTRAP_ALLOW_HTTP=1 allows an http:// bootstrap address, and
+// SCION_BOOTSTRAP_CERT_SHA256 is a comma-separated list of confirmed hex
+// SHA-256 certificate fingerprints. Unset variables keep the strict default.
+func bootstrapOptionsFromEnv() bootstrap.Options {
+	var opts bootstrap.Options
+	opts.AllowHTTP = os.Getenv("SCION_BOOTSTRAP_ALLOW_HTTP") == "1"
+	for _, fp := range strings.Split(os.Getenv("SCION_BOOTSTRAP_CERT_SHA256"), ",") {
+		if fp = strings.TrimSpace(fp); fp != "" {
+			opts.TrustedCertSHA256 = append(opts.TrustedCertSHA256, fp)
+		}
+	}
+	return opts
 }
