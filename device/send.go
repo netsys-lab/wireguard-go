@@ -453,9 +453,13 @@ func (device *Device) RoutineReadFromTUN() {
 						continue
 					}
 					if peer == nil {
-						device.scionLog.Errorf(scionlog.ComponentEgressLifecycle,
-							"[SCION-EGRESS] packetId=%d event=peer-lookup-failed lookupStage=before-translation lookupDst=%s",
+						device.scionLog.Debugf(scionlog.ComponentEgressLifecycle,
+							"[SCION-EGRESS] packetId=%d event=peer-lookup-failed lookupDst=%s",
 							packetID, dstIP.String())
+						device.scionLog.ErrorfEvery(device.scionErrThrottle,
+							"peer-lookup-failed/before-translation", scionlog.ComponentEgressLifecycle,
+							"[SCION-EGRESS] packetId=%d event=peer-lookup-failed lookupStage=before-translation",
+							packetID)
 						continue
 					}
 					device.scionLog.Debugf(scionlog.ComponentEgressLifecycle,
@@ -536,13 +540,19 @@ func (device *Device) RoutineReadFromTUN() {
 						if errors.Is(err, pathpool.ErrPathPending) {
 							mapped, iaErr := scionTr.MappedDestinationFor(dstIP)
 							if iaErr != nil {
-								device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=ia-extract err=%v", packetID, iaErr)
+								device.scionLog.ErrorfEvery(device.scionErrThrottle,
+									"translation-failed/ia-extract", scionlog.ComponentEgressLifecycle,
+									"[SCION-EGRESS] packetId=%d event=translation-failed reason=ia-extract err=%v",
+									packetID, iaErr)
 								continue
 							}
 
 							pending := device.scionPending()
 							if pending == nil {
-								device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed reason=pending-nil src=%s dst=%s", packetID, mapped.SrcIA, mapped.DstIA)
+								device.scionLog.ErrorfEvery(device.scionErrThrottle,
+									"translation-failed/pending-nil", scionlog.ComponentEgressLifecycle,
+									"[SCION-EGRESS] packetId=%d event=translation-failed reason=pending-nil srcIA=%s dstIA=%s",
+									packetID, mapped.SrcIA, mapped.DstIA)
 								continue
 							}
 
@@ -551,7 +561,10 @@ func (device *Device) RoutineReadFromTUN() {
 							continue
 						}
 
-						device.scionLog.Errorf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=translation-failed duration=%v err=%v", packetID, translateDur, err)
+						device.scionLog.ErrorfEvery(device.scionErrThrottle,
+							"translation-failed/translate", scionlog.ComponentEgressLifecycle,
+							"[SCION-EGRESS] packetId=%d event=translation-failed duration=%v err=%v",
+							packetID, translateDur, err)
 						continue
 					}
 					elem.PacketID = packetID
@@ -1038,7 +1051,8 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 		// Log socket success/failure
 		if firstID != 0 {
 			if err != nil {
-				device.scionLog.Errorf(scionlog.ComponentEgressLifecycle,
+				device.scionLog.ErrorfEvery(device.scionErrThrottle,
+					"socket-write-failed", scionlog.ComponentEgressLifecycle,
 					"[SCION-EGRESS] event=socket-write-failed peer=%s firstPacketId=%d tracedPackets=%d err=%v",
 					peer, firstID, tracedCount, err)
 			} else {

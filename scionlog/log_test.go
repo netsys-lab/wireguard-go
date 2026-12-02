@@ -22,6 +22,15 @@ func captureLogger() (*Logger, *[]string, *[]string) {
 	return l, verbose, errs
 }
 
+// requireDebugBuild skips tests that need Tracef/Debugf output, which only
+// exists in builds with the "debug" build tag.
+func requireDebugBuild(t *testing.T) {
+	t.Helper()
+	if !compiledDebug {
+		t.Skip("trace and debug logging is compiled out without the debug build tag")
+	}
+}
+
 func TestLogger_TraceSuppressedAtInfo(t *testing.T) {
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{Level: LogInfo})
@@ -74,6 +83,7 @@ func TestLogger_ErrorEmittedEvenAtErrorLevel(t *testing.T) {
 }
 
 func TestLogger_ComponentFilterSuppressesDebug(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{
 		Level: LogDebug,
@@ -109,6 +119,7 @@ func TestLogger_ComponentFilterDoesNotSuppressError(t *testing.T) {
 }
 
 func TestLogger_NilComponentEnablesAll(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{
 		Level:      LogDebug,
@@ -221,6 +232,7 @@ func TestLogger_WarnfSuppressedAtInfo(t *testing.T) {
 }
 
 func TestLogger_LevelHierarchy(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, errs := captureLogger()
 	l.SetConfig(LogConfig{Level: LogTrace})
 	l.Tracef(ComponentInit, "trace")
@@ -247,6 +259,7 @@ func TestLogger_LevelHierarchy(t *testing.T) {
 }
 
 func TestLogger_ConfigSwapPreservesState(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{Level: LogTrace})
 	l.Debugf(ComponentPath, "before swap")
@@ -295,6 +308,7 @@ func TestConfigFromEnv(t *testing.T) {
 }
 
 func TestLogger_ComponentFilterWithMultipleComponents(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{
 		Level: LogDebug,
@@ -323,6 +337,7 @@ func TestLogger_SuppressesInfoWhenLevelIsWarn(t *testing.T) {
 }
 
 func TestLogger_EmptyFormatString(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{Level: LogDebug})
 	l.Debugf(ComponentInit, "")
@@ -335,6 +350,7 @@ func TestLogger_EmptyFormatString(t *testing.T) {
 }
 
 func TestLogger_ManyArgs(t *testing.T) {
+	requireDebugBuild(t)
 	l, verbose, _ := captureLogger()
 	l.SetConfig(LogConfig{Level: LogTrace})
 	args := make([]any, 100)
@@ -461,5 +477,68 @@ func TestParseConfig_TrimsWhitespace(t *testing.T) {
 	}
 	if len(cfg.Components) != 2 {
 		t.Errorf("components count = %d, want 2", len(cfg.Components))
+	}
+}
+
+func TestEnabledMatchesShouldLog(t *testing.T) {
+	l, _, _ := captureLogger()
+	configs := []LogConfig{
+		{Level: LogInfo},
+		{Level: LogDebug, Components: map[Component]struct{}{}},
+		{Level: LogDebug, Components: map[Component]struct{}{ComponentPath: {}}},
+		{Level: LogError, Components: map[Component]struct{}{ComponentPath: {}}},
+	}
+	levels := []LogLevel{LogTrace, LogDebug, LogInfo, LogWarn, LogError}
+	comps := []Component{ComponentInit, ComponentPath, ComponentFlow}
+	for _, cfg := range configs {
+		l.SetConfig(cfg)
+		for _, lv := range levels {
+			for _, c := range comps {
+				want := l.shouldLog(lv, c) && (compiledDebug || lv >= LogInfo)
+				if lv >= LogWarn {
+					want = l.config.Load().Level <= lv
+				}
+				if l.Enabled(lv, c) != want {
+					t.Errorf("Enabled differs from expectation for level %d comp %s", lv, c)
+				}
+			}
+		}
+	}
+}
+
+func TestLogEffectiveConfigAlwaysEmitted(t *testing.T) {
+	l, verbose, _ := captureLogger()
+	l.SetConfig(LogConfig{Level: LogError, Components: map[Component]struct{}{}})
+	LogEffectiveConfig(l, "test", false)
+	if len(*verbose) != 1 {
+		t.Fatalf("expected 1 config line, got %d", len(*verbose))
+	}
+	line := (*verbose)[0]
+	for _, want := range []string{"[SCION-LOG-CONFIG]", "source=test", "level=error",
+		"components=none", "go=go1.", "commit=", "modified=", "tags="} {
+		if !strings.Contains(line, want) {
+			t.Errorf("config line %q does not contain %q", line, want)
+		}
+	}
+	if strings.Contains(line, "dumps=") {
+		t.Errorf("config line %q still contains dump flags", line)
+	}
+}
+
+func TestWarnIgnoresComponentFilter(t *testing.T) {
+	l, verbose, _ := captureLogger()
+	l.SetConfig(LogConfig{Level: LogInfo, Components: make(map[Component]struct{})})
+	l.Warnf(ComponentInit, "warn without components")
+	if len(*verbose) != 1 {
+		t.Errorf("want 1 warning without components, got %d", len(*verbose))
+	}
+}
+
+func TestWarnRespectsLevel(t *testing.T) {
+	l, verbose, _ := captureLogger()
+	l.SetConfig(LogConfig{Level: LogError})
+	l.Warnf(ComponentInit, "should not appear")
+	if len(*verbose) != 0 {
+		t.Errorf("warning should be suppressed at error level, got %d messages", len(*verbose))
 	}
 }

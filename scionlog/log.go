@@ -1,6 +1,8 @@
 package scionlog
 
 import (
+	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -92,15 +94,39 @@ func (l *Logger) shouldLog(level LogLevel, comp Component) bool {
 	return cfg.shouldComponentLog(comp)
 }
 
+// Enabled reports whether a message of the given level and component would be
+// emitted by Tracef, Debugf, Infof or Warnf. Callers use it to skip expensive
+// argument preparation. Trace, debug and info messages depend on the level and the
+// component filter; warnings and errors depend only on the level, like Warnf and
+// Errorf. In builds without the "debug" build tag it reports false for LogTrace
+// and LogDebug.
+func (l *Logger) Enabled(level LogLevel, comp Component) bool {
+	if !compiledDebug && level < LogInfo {
+		return false
+	}
+	if level >= LogWarn {
+		return l.config.Load().Level <= level
+	}
+	return l.shouldLog(level, comp)
+}
+
 // Tracef logs very detailed diagnostics (per packet / per path) via verbosef.
+// It does nothing in builds without the "debug" build tag.
 func (l *Logger) Tracef(comp Component, format string, args ...any) {
+	if !compiledDebug {
+		return
+	}
 	if l.shouldLog(LogTrace, comp) {
 		l.verbosef(format, args...)
 	}
 }
 
-// Debugf logs debug information via verbosef.
+// Debugf logs debug information via verbosef. It does nothing in builds without
+// the "debug" build tag.
 func (l *Logger) Debugf(comp Component, format string, args ...any) {
+	if !compiledDebug {
+		return
+	}
 	if l.shouldLog(LogDebug, comp) {
 		l.verbosef(format, args...)
 	}
@@ -113,12 +139,19 @@ func (l *Logger) Infof(comp Component, format string, args ...any) {
 	}
 }
 
-// Warnf logs recoverable problems. Note: it uses verbosef, so on Android it
-// appears with logcat priority DEBUG, not WARN.
+// Warnf logs recoverable problems. It uses verbosef, so on Android it appears
+// with logcat priority DEBUG, not WARN. Warnings ignore the component filter so
+// that they also appear when no component is enabled (release); only the level
+// threshold applies.
 func (l *Logger) Warnf(comp Component, format string, args ...any) {
-	if l.shouldLog(LogWarn, comp) {
+	if l.config.Load().Level <= LogWarn {
 		l.verbosef(format, args...)
 	}
+}
+
+// always writes a message via verbosef regardless of level and component filter.
+func (l *Logger) always(format string, args ...any) {
+	l.verbosef(format, args...)
 }
 
 // Errorf always logs via errorf. It ignores both the level threshold and the
@@ -127,9 +160,41 @@ func (l *Logger) Errorf(comp Component, format string, args ...any) {
 	l.errorf(format, args...)
 }
 
+// buildInfoFields returns the VCS revision (first 12 characters), the VCS
+// modified flag and the build tags recorded in the binary. Missing values are
+// reported as "unknown" (commit, modified) and "none" (tags).
+func buildInfoFields() (commit, modified, tags string) {
+	commit, modified, tags = "unknown", "unknown", "none"
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return
+	}
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			if setting.Value != "" {
+				commit = setting.Value
+				if len(commit) > 12 {
+					commit = commit[:12]
+				}
+			}
+		case "vcs.modified":
+			if setting.Value != "" {
+				modified = setting.Value
+			}
+		case "-tags":
+			if setting.Value != "" {
+				tags = setting.Value
+			}
+		}
+	}
+	return
+}
+
 // LogEffectiveConfig emits one "[SCION-LOG-CONFIG]" line describing the active
-// configuration (component init, level info). The dump flags in the message are
-// hard-coded to false; the Android dump flags are currently not evaluated.
+// configuration and the build (commit, modified flag, Go version, build tags).
+// The line is written regardless of the configured level and component filter,
+// so it also appears in release configurations.
 func LogEffectiveConfig(l *Logger, source string, debugBuild bool) {
 	cfg := l.Config()
 
@@ -159,7 +224,10 @@ func LogEffectiveConfig(l *Logger, source string, debugBuild bool) {
 		sort.Strings(compNames)
 	}
 
-	l.Infof(ComponentInit,
-		"[SCION-LOG-CONFIG] source=%s level=%s components=%s fullTopology=false packetBytes=false pathBytes=false internalStructs=false debugBuild=%v",
-		source, levelStr, strings.Join(compNames, ","), debugBuild)
+	commit, modified, tags := buildInfoFields()
+	l.always(
+		"[SCION-LOG-CONFIG] source=%s level=%s components=%s debugBuild=%v "+
+			"commit=%s modified=%s go=%s tags=%s",
+		source, levelStr, strings.Join(compNames, ","), debugBuild,
+		commit, modified, runtime.Version(), tags)
 }

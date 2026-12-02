@@ -128,7 +128,7 @@ func (t *Translator) WGSrcIPv6() (net.IP, error) {
 	// Priority 1: Use explicitly configured address (Android path).
 	if t.configuredIPv6 != nil {
 		ip := append(net.IP(nil), t.configuredIPv6...)
-		t.log.Infof(scionlog.ComponentPath, "[WG-ADDR] using configured WG IPv6 sourceMode=android-config ip=%s", ip)
+		t.log.Debugf(scionlog.ComponentPath, "[WG-ADDR] using configured WG IPv6 sourceMode=android-config ip=%s", ip)
 		return ip, nil
 	}
 
@@ -142,7 +142,7 @@ func (t *Translator) WGSrcIPv6() (net.IP, error) {
 		return nil, fmt.Errorf("no IPv6 source: configuredIPv6=<none> interfaceLookup=failed iface=%s err=%w", t.ifaceName, err)
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[WG-ADDR] interface IPv6 lookup success iface=%s ip=%s", t.ifaceName, ip)
+	t.log.Debugf(scionlog.ComponentPath, "[WG-ADDR] interface IPv6 lookup success iface=%s ip=%s", t.ifaceName, ip)
 	return ip, nil
 }
 
@@ -152,7 +152,7 @@ func (t *Translator) WGSrcIPv4() (net.IP, error) {
 		ip := append(net.IP(nil), t.wgSrcIP...)
 		t.wgSrcIPMu.RUnlock()
 
-		t.log.Infof(scionlog.ComponentPath, "[WG-ADDR] using cached WG IPv4 iface=%s ip=%s", t.ifaceName, ip)
+		t.log.Debugf(scionlog.ComponentPath, "[WG-ADDR] using cached WG IPv4 iface=%s ip=%s", t.ifaceName, ip)
 		return ip, nil
 	}
 	t.wgSrcIPMu.RUnlock()
@@ -163,7 +163,7 @@ func (t *Translator) WGSrcIPv4() (net.IP, error) {
 	// Double-check, falls eine andere Goroutine die IP inzwischen gesetzt hat.
 	if t.wgSrcIP != nil && t.wgSrcIP.To4() != nil {
 		ip := append(net.IP(nil), t.wgSrcIP...)
-		t.log.Infof(scionlog.ComponentPath, "[WG-ADDR] using cached WG IPv4 after lock iface=%s ip=%s", t.ifaceName, ip)
+		t.log.Debugf(scionlog.ComponentPath, "[WG-ADDR] using cached WG IPv4 after lock iface=%s ip=%s", t.ifaceName, ip)
 		return ip, nil
 	}
 
@@ -171,7 +171,7 @@ func (t *Translator) WGSrcIPv4() (net.IP, error) {
 	if t.configuredIPv4 != nil {
 		ip := append(net.IP(nil), t.configuredIPv4...)
 		t.wgSrcIP = append(net.IP(nil), ip...)
-		t.log.Infof(scionlog.ComponentPath, "[WG-ADDR] using configured WG IPv4 sourceMode=android-config ip=%s", ip)
+		t.log.Debugf(scionlog.ComponentPath, "[WG-ADDR] using configured WG IPv4 sourceMode=android-config ip=%s", ip)
 		return ip, nil
 	}
 
@@ -188,7 +188,7 @@ func (t *Translator) WGSrcIPv4() (net.IP, error) {
 
 	t.wgSrcIP = append(net.IP(nil), ip...)
 
-	t.log.Infof(scionlog.ComponentPath, "[WG-ADDR] lazy WG IPv4 lookup success iface=%s ip=%s", t.ifaceName, ip)
+	t.log.Debugf(scionlog.ComponentPath, "[WG-ADDR] lazy WG IPv4 lookup success iface=%s ip=%s", t.ifaceName, ip)
 
 	return append(net.IP(nil), ip...), nil
 }
@@ -200,10 +200,10 @@ type MappedDestination struct {
 }
 
 func (t *Translator) MappedDestinationFor(dstIP net.IP) (MappedDestination, error) {
-	t.log.Infof(scionlog.ComponentPath, "[IA-MAP] enter dstIP=%s localIA=%s", ipString(dstIP), t.localIA)
+	t.log.Debugf(scionlog.ComponentPath, "[IA-MAP] enter dstIP=%s localIA=%s", ipString(dstIP), t.localIA)
 
 	if !IsSCIONMapped(dstIP) {
-		t.log.Infof(scionlog.ComponentPath, "[IA-MAP] not SCION-mapped dstIP=%s", ipString(dstIP))
+		t.log.Debugf(scionlog.ComponentPath, "[IA-MAP] not SCION-mapped dstIP=%s", ipString(dstIP))
 		return MappedDestination{}, fmt.Errorf("dst IP is not SCION-mapped: %s", dstIP)
 	}
 
@@ -227,7 +227,7 @@ func (t *Translator) MappedDestinationFor(dstIP net.IP) (MappedDestination, erro
 		return MappedDestination{}, fmt.Errorf("convert host IP: %w", hostErr)
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[IA-MAP] success dstIP=%s srcIA=%s dstIA=%s isd=%d asn=%d localPrefix=%d subnet=%d host=%s hostIP=%s hostIsIPv4=%v",
+	t.log.Debugf(scionlog.ComponentPath, "[IA-MAP] success dstIP=%s srcIA=%s dstIA=%s isd=%d asn=%d localPrefix=%d subnet=%d host=%s hostIP=%s hostIsIPv4=%v",
 		ipString(dstIP),
 		srcIA,
 		dstIA,
@@ -371,7 +371,7 @@ func (t *Translator) ReadOutboundPacket(pkt []byte, dstIP net.IP, srcIP net.IP, 
 }
 
 func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, srcIP net.IP, hostPort int, isIPv6 bool, overrideFP string) ([]byte, error) {
-	t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] enter pkt=%s srcIP=%s dstIP=%s hostPort=%d isIPv6=%v localIA=%s brAddr=%s overrideFP=%s",
+	t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] enter pkt=%s srcIP=%s dstIP=%s hostPort=%d isIPv6=%v localIA=%s brAddr=%s overrideFP=%s",
 		packetSummary(pkt),
 		ipString(srcIP),
 		ipString(dstIP),
@@ -383,7 +383,7 @@ func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, sr
 	)
 
 	if !isIPv6 {
-		t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] bypass normal IPv4 packet dstIP=%s pktLen=%d",
+		t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] bypass normal IPv4 packet dstIP=%s pktLen=%d",
 			ipString(dstIP),
 			len(pkt),
 		)
@@ -391,19 +391,18 @@ func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, sr
 	}
 
 	if !IsSCIONMapped(dstIP) {
-		t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] bypass: dstIP is not SCION-mapped dstIP=%s pktLen=%d",
+		t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] bypass: dstIP is not SCION-mapped dstIP=%s pktLen=%d",
 			ipString(dstIP),
 			len(pkt),
 		)
 		return pkt, nil
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] SCION-mapped destination detected dstIP=%s", ipString(dstIP))
+	t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] SCION-mapped destination detected dstIP=%s", ipString(dstIP))
 
-	t.log.Infof(scionlog.ComponentPath, "HIER mussen wir eigentlich schon als srcIP die IP des WG Interface ubergeben.")
 	newpkt, nextHop, err := t.TranslateEgressWithOverride(pkt, srcIP, hostPort, nil, overrideFP)
 	if err != nil {
-		t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] TranslateEgress failed srcIP=%s dstIP=%s hostPort=%d err=%v",
+		t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] TranslateEgress failed srcIP=%s dstIP=%s hostPort=%d err=%v",
 			ipString(srcIP),
 			ipString(dstIP),
 			hostPort,
@@ -412,7 +411,7 @@ func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, sr
 		return pkt, fmt.Errorf("TranslateEgress failed: %w", err)
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[READ-OUTBOUND] translated successfully originalLen=%d translatedLen=%d nextHop=%s",
+	t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] translated successfully originalLen=%d translatedLen=%d nextHop=%s",
 		len(pkt),
 		len(newpkt),
 		udpAddrString(nextHop),
@@ -426,10 +425,10 @@ func (t *Translator) getPathFromCache(srcIA, dstIA addr.IA) (path.Path, error) {
 }
 
 func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, overrideFP string) (path.Path, error) {
-	t.log.Infof(scionlog.ComponentPath, "[PATHLOOKUP] enter srcIA=%s dstIA=%s", srcIA, dstIA)
+	t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] enter srcIA=%s dstIA=%s", srcIA, dstIA)
 
 	if srcIA == dstIA {
-		t.log.Infof(scionlog.ComponentPath, "[PATHLOOKUP] same-AS traffic detected srcIA=%s dstIA=%s using empty path", srcIA, dstIA)
+		t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] same-AS traffic detected srcIA=%s dstIA=%s using empty path", srcIA, dstIA)
 		return path.Path{}, nil
 	}
 
@@ -437,13 +436,13 @@ func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, override
 	defer cancel()
 
 	start := time.Now()
-	t.log.Infof(scionlog.ComponentPath, "[PATHLOOKUP] cache.Get start srcIA=%s dstIA=%s timeout=2s", srcIA, dstIA)
+	t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] cache.Get start srcIA=%s dstIA=%s timeout=2s", srcIA, dstIA)
 
 	CachedPaths, err := t.cache.Get(ctx, srcIA, dstIA)
 	elapsed := time.Since(start)
 
 	if err != nil {
-		t.log.Infof(scionlog.ComponentPath, "[PATHLOOKUP] cache.Get failed srcIA=%s dstIA=%s elapsed=%s err=%v",
+		t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] cache.Get failed srcIA=%s dstIA=%s elapsed=%s err=%v",
 			srcIA,
 			dstIA,
 			elapsed,
@@ -452,7 +451,7 @@ func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, override
 		return path.Path{}, fmt.Errorf("path cache error for %s -> %s: %w", srcIA, dstIA, err)
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[PATHLOOKUP] cache.Get returned srcIA=%s dstIA=%s elapsed=%s count=%d",
+	t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] cache.Get returned srcIA=%s dstIA=%s elapsed=%s count=%d",
 		srcIA,
 		dstIA,
 		elapsed,
@@ -460,33 +459,35 @@ func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, override
 	)
 
 	if len(CachedPaths) == 0 {
-		t.log.Infof(scionlog.ComponentPath, "[PATHLOOKUP] no paths available srcIA=%s dstIA=%s", srcIA, dstIA)
+		t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] no paths available srcIA=%s dstIA=%s", srcIA, dstIA)
 		return path.Path{}, fmt.Errorf("no paths for %s -> %s", srcIA, dstIA)
 	}
 
-	for i, cp := range CachedPaths {
-		meta := cp.Path.Metadata()
+	if t.log.Enabled(scionlog.LogDebug, scionlog.ComponentPath) {
+		for i, cp := range CachedPaths {
+			meta := cp.Path.Metadata()
 
-		var expiry time.Time
-		var mtu uint16
-		var interfaces any
+			var expiry time.Time
+			var mtu uint16
+			var interfaces any
 
-		if meta != nil {
-			expiry = meta.Expiry
-			mtu = meta.MTU
-			interfaces = meta.Interfaces
+			if meta != nil {
+				expiry = meta.Expiry
+				mtu = meta.MTU
+				interfaces = meta.Interfaces
+			}
+
+			t.log.Debugf(scionlog.ComponentPath, "[PATHPOOL] candidate path[%d]: src=%s dst=%s fp=%s nextHop=%v expiry=%s mtu=%d interfaces=%v",
+				i,
+				srcIA,
+				dstIA,
+				cp.Fingerprint,
+				cp.NextHop,
+				expiry.Format(time.RFC3339Nano),
+				mtu,
+				interfaces,
+			)
 		}
-
-		t.log.Infof(scionlog.ComponentPath, "[PATHPOOL] candidate path[%d]: src=%s dst=%s fp=%s nextHop=%v expiry=%s mtu=%d interfaces=%v",
-			i,
-			srcIA,
-			dstIA,
-			cp.Fingerprint,
-			cp.NextHop,
-			expiry.Format(time.RFC3339Nano),
-			mtu,
-			interfaces,
-		)
 	}
 
 	//Path Selection Criteria
@@ -499,12 +500,12 @@ func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, override
 			if cp.Fingerprint == overrideFP {
 				selectedcachedpath = cp
 				overrideFound = true
-				t.log.Infof(scionlog.ComponentPath, "[PATHPOOL] using manual flow path override fp=%s nextHop=%v", cp.Fingerprint, cp.NextHop)
+				t.log.Debugf(scionlog.ComponentPath, "[PATHPOOL] using manual flow path override fp=%s nextHop=%v", cp.Fingerprint, cp.NextHop)
 				break
 			}
 		}
 		if !overrideFound {
-			t.log.Infof(scionlog.ComponentPath, "[PATHPOOL] manual path override fp=%s not found among %d cached paths; falling back to policy/default", overrideFP, len(CachedPaths))
+			t.log.Debugf(scionlog.ComponentPath, "[PATHPOOL] manual path override fp=%s not found among %d cached paths; falling back to policy/default", overrideFP, len(CachedPaths))
 		}
 	}
 
@@ -516,30 +517,32 @@ func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, override
 		}
 	}
 
-	meta := selectedcachedpath.Path.Metadata()
+	if t.log.Enabled(scionlog.LogDebug, scionlog.ComponentPath) {
+		meta := selectedcachedpath.Path.Metadata()
 
-	var expiry time.Time
-	var mtu uint16
-	var interfaces any
+		var expiry time.Time
+		var mtu uint16
+		var interfaces any
 
-	if meta != nil {
-		expiry = meta.Expiry
-		mtu = meta.MTU
-		interfaces = meta.Interfaces
+		if meta != nil {
+			expiry = meta.Expiry
+			mtu = meta.MTU
+			interfaces = meta.Interfaces
+		}
+
+		t.log.Debugf(scionlog.ComponentPath, "[PATHPOOL] selection strategy=first-valid src=%s dst=%s selectedFingerprint=%s nextHop=%v expiry=%s mtu=%d interfaces=%v available=%d",
+			srcIA,
+			dstIA,
+			selectedcachedpath.Fingerprint,
+			selectedcachedpath.NextHop,
+			expiry.Format(time.RFC3339Nano),
+			mtu,
+			interfaces,
+			len(CachedPaths),
+		)
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[PATHPOOL] selection strategy=first-valid src=%s dst=%s selectedFingerprint=%s nextHop=%v expiry=%s mtu=%d interfaces=%v available=%d",
-		srcIA,
-		dstIA,
-		selectedcachedpath.Fingerprint,
-		selectedcachedpath.NextHop,
-		expiry.Format(time.RFC3339Nano),
-		mtu,
-		interfaces,
-		len(CachedPaths),
-	)
-
-	t.log.Infof(scionlog.ComponentPath, "[PATHPOOL] selected cached path: srcIA=%s dstIA=%s fp=%s nextHop=%v",
+	t.log.Debugf(scionlog.ComponentPath, "[PATHPOOL] selected cached path: srcIA=%s dstIA=%s fp=%s nextHop=%v",
 		srcIA, dstIA, selectedcachedpath.Fingerprint, selectedcachedpath.NextHop)
 
 	//Extract snet path.Path including type assertion
@@ -871,7 +874,7 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 				Port: int(port),
 			}
 
-			t.log.Infof(
+			t.log.Debugf(
 				scionlog.ComponentPath, "[TRANSLATE-EGRESS] same-AS empty path, using direct dst host nextHop=%s selectedPort=%d innerDstPort=%d hasInnerDstPort=%v outerSrcPort=%d",
 				nextHop.String(),
 				port,
@@ -1013,7 +1016,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 
 	udpOuter := udpLayer.(*layers.UDP)
 
-	t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] outer UDP srcPort=%d dstPort=%d payloadLen=%d",
+	t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] outer UDP srcPort=%d dstPort=%d payloadLen=%d",
 		udpOuter.SrcPort,
 		udpOuter.DstPort,
 		len(udpOuter.Payload),
@@ -1053,7 +1056,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 		return pktData, nil
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] SCION decoded srcIA=%s dstIA=%s nextHdr=%v",
+	t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] SCION decoded srcIA=%s dstIA=%s nextHdr=%v",
 		scn.SrcIA,
 		scn.DstIA,
 		scn.NextHdr,
@@ -1085,7 +1088,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 				scmpPayload = append([]byte(nil), []byte(pld)...)
 			}
 
-			t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] SCMP typeCode=%v payloadLen=%d",
+			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] SCMP typeCode=%v payloadLen=%d",
 				scmp.TypeCode,
 				len(scmpPayload),
 			)
@@ -1123,7 +1126,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 	if l4Layer == nil && scn.NextHdr == slayers.L4TCP {
 		raw := []byte(pld)
 
-		t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] fallback TCP decode rawLen=%d", len(raw))
+		t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] fallback TCP decode rawLen=%d", len(raw))
 
 		if err := tcp.DecodeFromBytes(raw, gopacket.NilDecodeFeedback); err != nil {
 			return nil, fmt.Errorf("failed to decode fallback inner TCP: %w", err)
@@ -1153,11 +1156,11 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 	dst = mappedDst
 
 	if restoredDstIP != nil {
-		t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] overriding stateless dst=%s with restored client IP=%s", ipString(dst), ipString(restoredDstIP))
+		t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] overriding stateless dst=%s with restored client IP=%s", ipString(dst), ipString(restoredDstIP))
 		dst = restoredDstIP
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] reconstructed IPv6 addresses src=%s dst=%s",
+	t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] reconstructed IPv6 addresses src=%s dst=%s",
 		ipString(src),
 		ipString(dst),
 	)
@@ -1182,7 +1185,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 	//If both Src and Dst are IPv4, build IPv4 Packet
 	if dst4 != nil && src4 != nil {
 
-		t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] rebuilding inner IPv4 packet src=%s dst=%s l4Type=%T payloadLen=%d",
+		t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] rebuilding inner IPv4 packet src=%s dst=%s l4Type=%T payloadLen=%d",
 			ipString(src4),
 			ipString(dst4),
 			l4Layer,
@@ -1210,7 +1213,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 			}
 			inner.SetNetworkLayerForChecksum(ip4)
 
-			t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] serializing IPv4/UDP src=%s dst=%s srcPort=%d dstPort=%d payloadLen=%d",
+			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] serializing IPv4/UDP src=%s dst=%s srcPort=%d dstPort=%d payloadLen=%d",
 				ipString(ip4.SrcIP),
 				ipString(ip4.DstIP),
 				udp.SrcPort,
@@ -1229,7 +1232,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 			}
 
 			out := buf.Bytes()
-			t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv4/UDP serialization success len=%d", len(out))
+			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv4/UDP serialization success len=%d", len(out))
 			return out, nil
 
 		case *layers.TCP:
@@ -1255,7 +1258,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 
 			inner.SetNetworkLayerForChecksum(ip4)
 
-			t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] serializing IPv4/TCP src=%s dst=%s srcPort=%d dstPort=%d seq=%d ack=%d SYN=%v ACK=%v FIN=%v RST=%v PSH=%v window=%d options=%d payloadLen=%d",
+			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] serializing IPv4/TCP src=%s dst=%s srcPort=%d dstPort=%d seq=%d ack=%d SYN=%v ACK=%v FIN=%v RST=%v PSH=%v window=%d options=%d payloadLen=%d",
 				ipString(ip4.SrcIP),
 				ipString(ip4.DstIP),
 				inner.SrcPort,
@@ -1283,14 +1286,14 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 			}
 
 			out := buf.Bytes()
-			t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv4/TCP serialization success len=%d", len(out))
+			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv4/TCP serialization success len=%d", len(out))
 			return out, nil
 
 		}
 
 	} else {
 
-		t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] rebuilding inner IPv6 packet src=%s dst=%s l4Type=%T payloadLen=%d flowID=%d trafficClass=%d",
+		t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] rebuilding inner IPv6 packet src=%s dst=%s l4Type=%T payloadLen=%d flowID=%d trafficClass=%d",
 			ipString(src),
 			ipString(dst),
 			l4Layer,
@@ -1385,7 +1388,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 			innerICMP := l4Layer.(*layers.ICMPv6)
 			innerICMP.SetNetworkLayerForChecksum(ip6)
 
-			t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] serializing IPv6/ICMPv6 src=%s dst=%s typeCode=%v payloadLen=%d",
+			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] serializing IPv6/ICMPv6 src=%s dst=%s typeCode=%v payloadLen=%d",
 				ipString(ip6.SrcIP),
 				ipString(ip6.DstIP),
 				innerICMP.TypeCode,
@@ -1403,7 +1406,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 			}
 
 			out := buf.Bytes()
-			t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv6/ICMPv6 serialization success len=%d", len(out))
+			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv6/ICMPv6 serialization success len=%d", len(out))
 			return out, nil
 		}
 
@@ -1413,7 +1416,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 		return nil, fmt.Errorf("no packet serialized for l4Type=%T src=%s dst=%s", l4Layer, src, dst)
 	}
 
-	t.log.Infof(scionlog.ComponentPath, "[TRANSLATE-INGRESS] exit success rebuiltLen=%d src=%s dst=%s l4Type=%T",
+	t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] exit success rebuiltLen=%d src=%s dst=%s l4Type=%T",
 		len(out),
 		ipString(src),
 		ipString(dst),
@@ -1535,7 +1538,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 	if dstIP != nil && dstIP.To4() == nil {
 		dstIP = dstIP.To16()
 	}
-	t.log.Infof(scionlog.ComponentPath, "[SCION->IP] flow restore src=%s:%d dst=%s:%d", ipString(srcIP), remotePort, ipString(dstIP), localPort)
+	t.log.Debugf(scionlog.ComponentPath, "[SCION->IP] flow restore src=%s:%d dst=%s:%d", ipString(srcIP), remotePort, ipString(dstIP), localPort)
 	// Build inner IPv6 (or IPv4 if both are v4? For now always IPv6 as per current architecture, but support both)
 	buf := gopacket.NewSerializeBuffer()
 	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
@@ -1549,7 +1552,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			inner := &layers.UDP{SrcPort: layers.UDPPort(remotePort), DstPort: layers.UDPPort(localPort)}
 			inner.SetNetworkLayerForChecksum(ip4)
 			if err := gopacket.SerializeLayers(buf, opts, ip4, inner, gopacket.Payload(l4Payload)); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("serialize inner IPv4 UDP packet: %w", err)
 			}
 			_ = l
 			return buf.Bytes(), nil
@@ -1558,7 +1561,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			inner := &layers.TCP{SrcPort: layers.TCPPort(remotePort), DstPort: layers.TCPPort(localPort), Seq: tcp.Seq, Ack: tcp.Ack, SYN: tcp.SYN, ACK: tcp.ACK, FIN: tcp.FIN, RST: tcp.RST, PSH: tcp.PSH, URG: tcp.URG, ECE: tcp.ECE, CWR: tcp.CWR, NS: tcp.NS, Window: tcp.Window, Options: tcp.Options}
 			inner.SetNetworkLayerForChecksum(ip4)
 			if err := gopacket.SerializeLayers(buf, opts, ip4, inner, gopacket.Payload(l4Payload)); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("serialize inner IPv4 TCP packet: %w", err)
 			}
 			return buf.Bytes(), nil
 		}
@@ -1570,7 +1573,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			innerUDP := &layers.UDP{SrcPort: layers.UDPPort(remotePort), DstPort: layers.UDPPort(localPort)}
 			innerUDP.SetNetworkLayerForChecksum(ip6)
 			if err := gopacket.SerializeLayers(buf, opts, ip6, innerUDP, gopacket.Payload(l4Payload)); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("serialize inner IPv6 UDP packet: %w", err)
 			}
 			return buf.Bytes(), nil
 		case *layers.TCP:
@@ -1585,7 +1588,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			}
 			innerTCP.SetNetworkLayerForChecksum(ip6)
 			if err := gopacket.SerializeLayers(buf, opts, ip6, innerTCP, gopacket.Payload(l4Payload)); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("serialize inner IPv6 TCP packet: %w", err)
 			}
 			return buf.Bytes(), nil
 		}

@@ -101,7 +101,7 @@ func ParsePolicyFile(data []byte) (*PolicyFile, error) {
 
 	// Validate extends/failover reference ordering.
 	if err := pf.validateReferences(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("validate policy references: %w", err)
 	}
 
 	return &pf, nil
@@ -144,7 +144,7 @@ func (pf *PolicyFile) ResolvePolicies() (map[string]*ResolvedPolicy, error) {
 	// Resolve in document order so that base policies are resolved first.
 	for _, name := range pf.policyOrder {
 		if err := pf.resolveOne(name, resolved); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("resolve policies: %w", err)
 		}
 	}
 
@@ -225,7 +225,7 @@ func extractPolicyOrder(data []byte) ([]string, error) {
 	// Use json.Decoder to extract key order from the "policies" object.
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode policy file: %w", err)
 	}
 
 	policiesRaw, ok := raw["policies"]
@@ -248,7 +248,7 @@ func extractPolicyOrder(data []byte) ([]string, error) {
 	for dec.More() {
 		t, err := dec.Token()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read policy order token: %w", err)
 		}
 		key, ok := t.(string)
 		if !ok {
@@ -258,7 +258,7 @@ func extractPolicyOrder(data []byte) ([]string, error) {
 		// Skip the value.
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("skip policy value: %w", err)
 		}
 	}
 

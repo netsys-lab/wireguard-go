@@ -524,7 +524,8 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 			if scionTr != nil {
 				ingressClass := header_parsing.ClassifyIngress(elem.packet)
 				if ingressClass == header_parsing.ClassPlainIP {
-					device.log.Verbosef("[CLASSIFY-INGRESS] plain IP, skipping SCION handling")
+					device.scionLog.Tracef(scionlog.ComponentFlow,
+						"[CLASSIFY-INGRESS] plain IP, skipping SCION handling")
 				} else {
 					// SCION transport: try SCMP first (informational and errors), then TCP/UDP
 					if scmpInfo, err := header_parsing.ExtractSCMPInfo(elem.packet); err == nil {
@@ -542,11 +543,17 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] hit flow=%d via=scmp-quote protocol=%d", snap.ID, qt.Protocol)
 										translated, err := scionTr.TranslateIngress(elem.packet, nil)
 										if err != nil {
-											device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
+											device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] failed from %v", peer)
+											device.scionLog.WarnfEvery(device.scionErrThrottle,
+												"ingress/translate-failed", scionlog.ComponentFlow,
+												"[TRANSLATE-INGRESS] failed, dropping inbound packet: %v", err)
 											continue
 										}
 										if translated == nil {
-											device.log.Verbosef("[TRANSLATE-INGRESS] returned nil, dropping inbound packet from %v", peer)
+											device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] returned nil from %v", peer)
+											device.scionLog.WarnfEvery(device.scionErrThrottle,
+												"ingress/translate-nil", scionlog.ComponentFlow,
+												"[TRANSLATE-INGRESS] returned nil, dropping inbound packet")
 											continue
 										}
 										if len(translated) >= 40 && translated[0]>>4 == 6 {
@@ -557,7 +564,10 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 											}
 										}
 										if len(translated) > MaxMessageSize-MessageTransportOffsetContent {
-											device.log.Errorf("[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d", len(elem.packet), len(translated))
+											device.scionLog.ErrorfEvery(device.scionErrThrottle,
+												"ingress/too-large", scionlog.ComponentFlow,
+												"[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d",
+												len(elem.packet), len(translated))
 											continue
 										}
 										copy(elem.buffer[MessageTransportOffsetContent:], translated)
@@ -567,16 +577,25 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										oldLen := len(elem.packet)
 										translated, err := scionTr.TranslateIngress(elem.packet, nil)
 										if err != nil {
-											device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
+											device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] failed from %v", peer)
+											device.scionLog.WarnfEvery(device.scionErrThrottle,
+												"ingress/translate-failed", scionlog.ComponentFlow,
+												"[TRANSLATE-INGRESS] failed, dropping inbound packet: %v", err)
 											continue
 										}
 										if translated == nil {
-											device.log.Verbosef("[TRANSLATE-INGRESS] returned nil, dropping inbound packet from %v", peer)
+											device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] returned nil from %v", peer)
+											device.scionLog.WarnfEvery(device.scionErrThrottle,
+												"ingress/translate-nil", scionlog.ComponentFlow,
+												"[TRANSLATE-INGRESS] returned nil, dropping inbound packet")
 											continue
 										}
 										if !bytes.Equal(translated, elem.packet) {
 											if len(translated) > MaxMessageSize-MessageTransportOffsetContent {
-												device.log.Errorf("[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d", oldLen, len(translated))
+												device.scionLog.ErrorfEvery(device.scionErrThrottle,
+													"ingress/too-large", scionlog.ComponentFlow,
+													"[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d",
+													oldLen, len(translated))
 												continue
 											}
 											copy(elem.buffer[MessageTransportOffsetContent:], translated)
@@ -609,7 +628,9 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									if scmpInfo.Family == header_parsing.SCMPFamilyTraceroute {
 										translated, err2 := scionTr.TranslateIngress(elem.packet, nil)
 										if err2 != nil {
-											device.log.Verbosef("[SCMP->ICMP6] translate failed flow=%d err=%v", snap.ID, err2)
+											device.scionLog.WarnfEvery(device.scionErrThrottle,
+												"ingress/scmp-translate-failed", scionlog.ComponentFlow,
+												"[SCMP->ICMP6] translate failed flow=%d err=%v", snap.ID, err2)
 											continue
 										}
 										restored = translated
@@ -631,7 +652,9 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										if err != nil {
 											translated, err2 := scionTr.TranslateIngress(elem.packet, nil)
 											if err2 != nil {
-												device.log.Verbosef("[SCMP->ICMP6] translate failed %v", err2)
+												device.scionLog.WarnfEvery(device.scionErrThrottle,
+													"ingress/scmp-translate-failed", scionlog.ComponentFlow,
+													"[SCMP->ICMP6] translate failed: %v", err2)
 												continue
 											}
 											restored = translated
@@ -650,7 +673,10 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										}
 									}
 									if len(restored) > MaxMessageSize-MessageTransportOffsetContent {
-										device.log.Errorf("[SCMP->ICMP6] restored too large flow=%d", snap.ID)
+										device.scionLog.ErrorfEvery(device.scionErrThrottle,
+											"ingress/restored-too-large", scionlog.ComponentFlow,
+											"[SCMP->ICMP6] restored too large flow=%d",
+											snap.ID)
 										continue
 									}
 									copy(elem.buffer[MessageTransportOffsetContent:], restored)
@@ -671,16 +697,25 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 							oldLen := len(elem.packet)
 							translated, err := scionTr.TranslateIngress(elem.packet, nil)
 							if err != nil {
-								device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
+								device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] failed from %v", peer)
+								device.scionLog.WarnfEvery(device.scionErrThrottle,
+									"ingress/translate-failed", scionlog.ComponentFlow,
+									"[TRANSLATE-INGRESS] failed, dropping inbound packet: %v", err)
 								continue
 							}
 							if translated == nil {
-								device.log.Verbosef("[TRANSLATE-INGRESS] returned nil, dropping inbound packet from %v", peer)
+								device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] returned nil from %v", peer)
+								device.scionLog.WarnfEvery(device.scionErrThrottle,
+									"ingress/translate-nil", scionlog.ComponentFlow,
+									"[TRANSLATE-INGRESS] returned nil, dropping inbound packet")
 								continue
 							}
 							if !bytes.Equal(translated, elem.packet) {
 								if len(translated) > MaxMessageSize-MessageTransportOffsetContent {
-									device.log.Errorf("[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d", oldLen, len(translated))
+									device.scionLog.ErrorfEvery(device.scionErrThrottle,
+										"ingress/too-large", scionlog.ComponentFlow,
+										"[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d",
+										oldLen, len(translated))
 									continue
 								}
 								copy(elem.buffer[MessageTransportOffsetContent:], translated)
@@ -697,11 +732,16 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] hit flow=%d class=mapped", snap.ID)
 									restored, err := scionTr.TranslateIngressWithFlow(elem.packet, snap.LocalEndpoint.Addr, snap.LocalEndpoint.Port, snap.RemoteEndpoint.Addr, snap.RemoteEndpoint.Port)
 									if err != nil {
-										device.log.Verbosef("[SCION->IP] restore failed flow=%d err=%v", snap.ID, err)
+										device.scionLog.WarnfEvery(device.scionErrThrottle,
+											"ingress/restore-failed", scionlog.ComponentFlow,
+											"[SCION->IP] restore failed flow=%d err=%v", snap.ID, err)
 										continue
 									}
 									if len(restored) > MaxMessageSize-MessageTransportOffsetContent {
-										device.log.Errorf("[SCION->IP] restored too large flow=%d len=%d", snap.ID, len(restored))
+										device.scionLog.ErrorfEvery(device.scionErrThrottle,
+											"ingress/restored-too-large", scionlog.ComponentFlow,
+											"[SCION->IP] restored too large flow=%d len=%d",
+											snap.ID, len(restored))
 										continue
 									}
 									copy(elem.buffer[MessageTransportOffsetContent:], restored)
@@ -712,16 +752,25 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									oldLen := len(elem.packet)
 									translated, err := scionTr.TranslateIngress(elem.packet, nil)
 									if err != nil {
-										device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
+										device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] failed from %v", peer)
+										device.scionLog.WarnfEvery(device.scionErrThrottle,
+											"ingress/translate-failed", scionlog.ComponentFlow,
+											"[TRANSLATE-INGRESS] failed, dropping inbound packet: %v", err)
 										continue
 									}
 									if translated == nil {
-										device.log.Verbosef("[TRANSLATE-INGRESS] returned nil, dropping inbound packet from %v", peer)
+										device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] returned nil from %v", peer)
+										device.scionLog.WarnfEvery(device.scionErrThrottle,
+											"ingress/translate-nil", scionlog.ComponentFlow,
+											"[TRANSLATE-INGRESS] returned nil, dropping inbound packet")
 										continue
 									}
 									if !bytes.Equal(translated, elem.packet) {
 										if len(translated) > MaxMessageSize-MessageTransportOffsetContent {
-											device.log.Errorf("[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d", oldLen, len(translated))
+											device.scionLog.ErrorfEvery(device.scionErrThrottle,
+												"ingress/too-large", scionlog.ComponentFlow,
+												"[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d",
+												oldLen, len(translated))
 											continue
 										}
 										copy(elem.buffer[MessageTransportOffsetContent:], translated)
@@ -734,16 +783,25 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									oldLen := len(elem.packet)
 									translated, err := scionTr.TranslateIngress(elem.packet, nil)
 									if err != nil {
-										device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
+										device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] failed from %v", peer)
+										device.scionLog.WarnfEvery(device.scionErrThrottle,
+											"ingress/translate-failed", scionlog.ComponentFlow,
+											"[TRANSLATE-INGRESS] failed, dropping inbound packet: %v", err)
 										continue
 									}
 									if translated == nil {
-										device.log.Verbosef("[TRANSLATE-INGRESS] returned nil, dropping inbound packet from %v", peer)
+										device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] returned nil from %v", peer)
+										device.scionLog.WarnfEvery(device.scionErrThrottle,
+											"ingress/translate-nil", scionlog.ComponentFlow,
+											"[TRANSLATE-INGRESS] returned nil, dropping inbound packet")
 										continue
 									}
 									if !bytes.Equal(translated, elem.packet) {
 										if len(translated) > MaxMessageSize-MessageTransportOffsetContent {
-											device.log.Errorf("[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d", oldLen, len(translated))
+											device.scionLog.ErrorfEvery(device.scionErrThrottle,
+												"ingress/too-large", scionlog.ComponentFlow,
+												"[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d",
+												oldLen, len(translated))
 											continue
 										}
 										copy(elem.buffer[MessageTransportOffsetContent:], translated)
@@ -763,16 +821,25 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 						oldLen := len(elem.packet)
 						translated, err := scionTr.TranslateIngress(elem.packet, nil)
 						if err != nil {
-							device.log.Verbosef("[TRANSLATE-INGRESS] failed, dropping inbound packet from %v: %v", peer, err)
+							device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] failed from %v", peer)
+							device.scionLog.WarnfEvery(device.scionErrThrottle,
+								"ingress/translate-failed", scionlog.ComponentFlow,
+								"[TRANSLATE-INGRESS] failed, dropping inbound packet: %v", err)
 							continue
 						}
 						if translated == nil {
-							device.log.Verbosef("[TRANSLATE-INGRESS] returned nil, dropping inbound packet from %v", peer)
+							device.scionLog.Debugf(scionlog.ComponentFlow, "[TRANSLATE-INGRESS] returned nil from %v", peer)
+							device.scionLog.WarnfEvery(device.scionErrThrottle,
+								"ingress/translate-nil", scionlog.ComponentFlow,
+								"[TRANSLATE-INGRESS] returned nil, dropping inbound packet")
 							continue
 						}
 						if !bytes.Equal(translated, elem.packet) {
 							if len(translated) > MaxMessageSize-MessageTransportOffsetContent {
-								device.log.Errorf("[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d", oldLen, len(translated))
+								device.scionLog.ErrorfEvery(device.scionErrThrottle,
+									"ingress/too-large", scionlog.ComponentFlow,
+									"[TRANSLATE-INGRESS] translated packet too large oldLen=%d newLen=%d",
+									oldLen, len(translated))
 								continue
 							}
 							copy(elem.buffer[MessageTransportOffsetContent:], translated)

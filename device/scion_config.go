@@ -148,7 +148,7 @@ func loadLocalIAFromTopology(configDir string) (addr.IA, error) {
 func loadBRAddrFromTopology(configDir string) (*net.UDPAddr, error) {
 	topo, err := loadSCIONTopology(configDir)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load SCION topology: %w", err)
 	}
 
 	for name, br := range topo.BorderRouter {

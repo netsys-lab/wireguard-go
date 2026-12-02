@@ -1,6 +1,7 @@
 package pathpolicy
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -186,7 +187,7 @@ func parseSequence(seq string) ([]seqToken, error) {
 
 		hp, err := ParseHopPredicate(predStr)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("parse hop predicate %q: %w", predStr, err)
 		}
 
 		tokens = append(tokens, seqToken{

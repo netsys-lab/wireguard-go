@@ -132,7 +132,7 @@ func (pp *PathPool) refreshWorker(src, dst addr.IA, reason string, refreshID uin
 			}
 		}
 
-		pp.log.Infof(scionlog.ComponentPath, "[SCION-PATH] refreshId=%d event=refresh-failed src=%s dst=%s elapsedMs=%d remainingDeadlineMs=%d errorCategory=%s cause=%q reason=%s",
+		pp.log.Warnf(scionlog.ComponentPath, "[SCION-PATH] refreshId=%d event=refresh-failed src=%s dst=%s elapsedMs=%d remainingDeadlineMs=%d errorCategory=%s cause=%q reason=%s action=retry-later",
 			refreshID, src, dst, retrieveElapsed.Milliseconds(), remainingMs, errorCategory, cause, reason)
 		return
 	}
@@ -141,7 +141,7 @@ func (pp *PathPool) refreshWorker(src, dst addr.IA, reason string, refreshID uin
 		entry.lastError = ErrNoPaths
 		pp.mu.Unlock()
 
-		pp.log.Infof(scionlog.ComponentPath, "[SCION-PATH] refreshId=%d event=refresh-failed src=%s dst=%s elapsedMs=%d errorCategory=no-paths reason=%s",
+		pp.log.Warnf(scionlog.ComponentPath, "[SCION-PATH] refreshId=%d event=refresh-failed src=%s dst=%s elapsedMs=%d errorCategory=no-paths reason=%s action=retry-later",
 			refreshID, src, dst, retrieveElapsed.Milliseconds(), reason)
 		return
 	}
