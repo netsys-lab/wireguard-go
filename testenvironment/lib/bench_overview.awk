@@ -9,9 +9,15 @@
 # WireGuard (its cpu_ms_per_mbit is shown in column scitra-client).
 BEGIN { FS = "\t" }
 FNR == 1 { next }
-FILENAME ~ /reference-client/ { if ($2 == "client") v[$1, "scitra-client"] = $3; next }
+FILENAME ~ /reference-client/ {
+    if ($2 == "client" || $2 == "scitra-client-same-as") v[$1, "scitra-client"] = $3
+    next
+}
 {
-    v[$1, $2] = $3
+    # same-AS rows (run_benchmarks.sh --same-as) have their own metric names; their target
+    # client-same-as is shown in column client.
+    t = ($2 == "client-same-as") ? "client" : $2
+    v[$1, t] = $3
     if (!($1 in seen)) { seen[$1] = 1; order[++n] = $1 }
 }
 function num(x) { return x != "" && x != "NA" }

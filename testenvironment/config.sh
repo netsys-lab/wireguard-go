@@ -155,6 +155,7 @@ export BOOTSTRAP_PY="${BOOTSTRAP_PY:-$TESTENV_DIR/tools/bootstrap_server.py}"
 # Scitra / website
 # -----------------------------------------------------------------------------
 export SCITRA_PORT="${SCITRA_PORT:-8000}"
+export IPERF_PORT="${IPERF_PORT:-5201}"
 export PLAIN_WEBSITE_PORT="${PLAIN_WEBSITE_PORT:-8080}"
 export SCITRA_TUN_IFACE="${SCITRA_TUN_IFACE:-scion}"
 export WEBSITE_DIR="${WEBSITE_DIR:-$TESTENV_DIR/website}"

@@ -240,6 +240,25 @@ file is skipped with a note. Use the whole set (`run_reference_benchmarks.sh`) t
 SCION keeps building paths for a while after `up`, which loads the machine (measured: 43–49 % idle instead of about 70 %).
 `run_reference_benchmarks.sh` therefore waits `BENCH_SETTLE_SECONDS` (default 120) after each `up`.
 
+### Same-AS target (`--same-as`)
+
+The border routers cap both translators at about 25 Mbit/s in the small topology, which hides their real limits. With
+`--same-as` (also for `run_reference_benchmarks.sh`) the benchmark additionally measures against the reference Scitra-TUN in
+`Server`. It has an address in the **source AS** (`10.0.0.100`, mapped to an IPv6 address; an iperf3 server listens there), so
+our translator uses the empty path and sends directly to the host: no border router, no path lookup, no path switch.
+
+```bash
+./run_benchmarks.sh --mode full --same-as --out ../bench-runs/<name>
+./run_reference_benchmarks.sh --same-as --out ../bench-runs/<name>
+```
+
+It adds the targets `client-same-as` (our translator) and `scitra-client-same-as` (Scitra-TUN in the client) and the metrics
+`iperf_tcp_up_mbps_same_as`, `iperf_tcp_down_mbps_same_as` and `cpu_ms_per_mbit_same_as` (rows of the same names in
+`overview.tsv`, with `vs_scitra_client` as usual). Limits: SCION path selection, path switching and the border routers are not
+exercised; Scitra-TUN in the client runs without WireGuard, our client with it, so the comparison is only fair together with
+`wg_cost`. Without `--same-as` nothing changes. `up --scitra-client` now also starts the reference Scitra-TUN in `Server`
+(needed as the target) and adds a route to its address in `Client`.
+
 ### Compare
 
 ```bash

@@ -41,15 +41,21 @@ source "$SCRIPT_DIR/lib/bench_cpu.sh"
 # --mode quick|full: quick (default) measures only "client" (our translator, or Scitra-TUN in the
 # client in Scitra client mode); full also measures plain, wg-plain and scitra.
 # --profile: record a CPU (10 s) and an allocation profile of the client during the bulk transfer.
+# --same-as: also measure iperf3 throughput and CPU cost against the reference Scitra-TUN in namespace
+# Server, which sits in the source AS of the client: no border router and no path in between, so
+# the border routers do not cap the result. Targets client-same-as (our translator) or
+# scitra-client-same-as (Scitra-TUN in the client); metrics carry the suffix _same_as.
 OUT_DIR=""
 MODE="quick"
 DO_PROFILE=0
+DO_SAME_AS=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --out) OUT_DIR="${2:-}"; shift 2 ;;
         --mode) MODE="${2:-}"; shift 2 ;;
         --profile) DO_PROFILE=1; shift ;;
-        *) echo "usage: $0 [--mode quick|full] [--out DIR] [--profile]" >&2; exit 2 ;;
+        --same-as) DO_SAME_AS=1; shift ;;
+        *) echo "usage: $0 [--mode quick|full] [--out DIR] [--profile] [--same-as]" >&2; exit 2 ;;
     esac
 done
 if [[ "$MODE" != "quick" && "$MODE" != "full" ]]; then
@@ -72,6 +78,23 @@ if [[ "$MODE" == "full" ]]; then
         DO_SCITRA=1
     fi
 fi
+
+# --same-as needs the reference Scitra-TUN in namespace Server (started by 08-scitra-server.sh).
+# The process belongs to root, so check /proc instead of "kill -0" (fails without permission).
+SAME_AS_IP=""
+SAME_AS_PID_FILE="${REFERENCE_SCITRA_PID_FILE:-$STATE_DIR_BENCH/reference-scitra.pid}"
+if [[ "$DO_SAME_AS" == 1 ]]; then
+    SAME_AS_IP="$(cat "$STATE_DIR_BENCH/reference-scitra-ip.txt" 2>/dev/null || true)"
+    if [[ -z "$SAME_AS_IP" || ! -s "$SAME_AS_PID_FILE" ]] \
+        || [[ ! -d "/proc/$(head -1 "$SAME_AS_PID_FILE")" ]]; then
+        echo "WARNING: --same-as: the reference Scitra-TUN in namespace Server is not running;" \
+            "continuing without the same-AS target." >&2
+        DO_SAME_AS=0
+        SAME_AS_IP=""
+    fi
+fi
+SAME_AS_TARGET="client-same-as"
+[[ "$CLIENT_SCITRA_MODE" == 1 ]] && SAME_AS_TARGET="scitra-client-same-as"
 if [[ -z "$OUT_DIR" ]]; then
     COMMIT_SHORT="$(git -C "$SCRIPT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
     OUT_DIR="$SCRIPT_DIR/.runtime/bench/$(date +%Y%m%d-%H%M%S)-$COMMIT_SHORT"
@@ -79,6 +102,7 @@ fi
 mkdir -p "$OUT_DIR"
 write_bench_meta "$OUT_DIR"
 echo "mode=$MODE" >> "$OUT_DIR/meta.txt"
+[[ "$DO_SAME_AS" == 1 ]] && echo "same_as=$SAME_AS_IP" >> "$OUT_DIR/meta.txt"
 
 # Keep a copy of the whole output
 mkdir -p "$SCRIPT_DIR/.runtime/logs"
@@ -169,12 +193,20 @@ remove_wg_plain_route() {
     WG_PLAIN_ROUTE_ADDED=0
 }
 
+# stop_same_as_server: stops the iperf3 server of the same-AS target in namespace Server (matched by
+# its bind address, so no other iperf3 process is touched).
+stop_same_as_server() {
+    [[ -n "$SAME_AS_IP" ]] || return 0
+    sudo ip netns exec Server pkill -f "iperf3 -s -B $SAME_AS_IP" 2>/dev/null || true
+}
+
 cleanup() {
     remove_wg_plain_route
     [[ -n "$PID_CPU_PROF" ]] && kill "$PID_CPU_PROF" 2>/dev/null
     [[ -n "$PID_ALLOC_PROF" ]] && kill "$PID_ALLOC_PROF" 2>/dev/null
     sudo ip netns exec ScitraServer pkill -f "iperf3.*${IPERF_PLAIN_PORT}" 2>/dev/null || true
     sudo ip netns exec ScitraServer pkill -f "iperf3.*${IPERF_PORT}" 2>/dev/null || true
+    stop_same_as_server
 }
 trap cleanup EXIT INT TERM
 
@@ -579,6 +611,19 @@ else
     run_iperf_udp "Client" "$SCION_MAPPED_IP" "10M"      "true" "$CLIENT_IPERF_PREFIX Stream  " "$IPERF_PORT" client
 fi
 
+# --- 4a. SAME-AS TARGET (--same-as) ---
+# The reference Scitra-TUN in namespace Server has the address of the source AS, so the translators
+# send to it with an empty path and without border routers in between. The iperf3 server must
+# start here, after the cleanup above, because pkill matches processes of all namespaces.
+if [[ "$DO_SAME_AS" == 1 ]]; then
+    echo ""
+    echo "--- [4a] Same-AS target ($SAME_AS_IP, no border router, no path) ---"
+    sudo ip netns exec Server iperf3 -s -B "$SAME_AS_IP" -p "$IPERF_PORT" -D
+    sleep 1
+    run_iperf_tcp "Client" "$SAME_AS_IP" "download" "true" "$CLIENT_IPERF_PREFIX Same-AS Download" "$IPERF_PORT" "$SAME_AS_TARGET"
+    run_iperf_tcp "Client" "$SAME_AS_IP" "upload"   "true" "$CLIENT_IPERF_PREFIX Same-AS Upload  " "$IPERF_PORT" "$SAME_AS_TARGET"
+fi
+
 # --- 4b. COST AT A FIXED RATE ---
 # read_pid FILE: prints the process id stored in FILE; nothing if the file is missing or empty.
 read_pid() {
@@ -618,10 +663,20 @@ else
     cost_target client Client "$WG_CLIENT_PID_FILE" "$CLIENT_RESULT_LABEL" \
         "$SCION_MAPPED_IP" true "$IPERF_PORT"
 fi
+if [[ "$DO_SAME_AS" == 1 ]]; then
+    if [[ "$CLIENT_SCITRA_MODE" == 1 ]]; then
+        cost_target "$SAME_AS_TARGET" Client "$SCITRA_CLIENT_PID_FILE" "Scitra-TUN in Client (same AS)" \
+            "$SAME_AS_IP" true "$IPERF_PORT"
+    else
+        cost_target "$SAME_AS_TARGET" Client "$WG_CLIENT_PID_FILE" "$CLIENT_RESULT_LABEL (same AS)" \
+            "$SAME_AS_IP" true "$IPERF_PORT"
+    fi
+fi
 
 # Stop the iperf3 servers
 sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PLAIN_PORT" 2>/dev/null || true
 sudo ip netns exec ScitraServer pkill -f "iperf3.*$IPERF_PORT" 2>/dev/null || true
+stop_same_as_server
 remove_wg_plain_route
 
 # --- SUMMARY ---
@@ -642,7 +697,9 @@ write_summary() {
     summarize "$OUT_DIR/latency.tsv" 5 6 latency_total_ms
     summarize "$OUT_DIR/bulk.tsv" 3 4 bulk_mbps
     summarize "$OUT_DIR/load.tsv" 3 0 load_rps
-    summarize "$OUT_DIR/cpu.tsv" 12 0 cpu_ms_per_mbit
+    # cpu cost: the same-AS targets get their own metric name
+    tsv_stats "$OUT_DIR/cpu.tsv" 1 12 0 | awk -F'\t' 'BEGIN { OFS = "\t" }
+        { m = "cpu_ms_per_mbit"; if ($1 ~ /-same-as$/) m = m "_same_as"; print m, $0 }' >> "$out"
 
     # iperf: one metric per mode and target: MODE METRIC
     local mode metric target line
@@ -650,6 +707,17 @@ write_summary() {
         metric="${mode#*:}"
         mode="${mode%%:*}"
         for target in plain wg-plain scitra client; do
+            line=$(tsv_stats "$OUT_DIR/iperf.tsv" 1,2 4 0 "$(printf '%s\t%s' "$target" "$mode")")
+            [[ -z "$line" ]] && continue
+            printf '%s\t%s\n' "$metric" "$(echo "$line" | cut -f1,3-)" >> "$out"
+        done
+    done
+
+    # same-AS iperf: own metric names, only present with --same-as
+    for mode in upload:iperf_tcp_up_mbps_same_as download:iperf_tcp_down_mbps_same_as; do
+        metric="${mode#*:}"
+        mode="${mode%%:*}"
+        for target in client-same-as scitra-client-same-as; do
             line=$(tsv_stats "$OUT_DIR/iperf.tsv" 1,2 4 0 "$(printf '%s\t%s' "$target" "$mode")")
             [[ -z "$line" ]] && continue
             printf '%s\t%s\n' "$metric" "$(echo "$line" | cut -f1,3-)" >> "$out"

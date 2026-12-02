@@ -6,7 +6,10 @@ set -uo pipefail
 # new machine and after a new SCION or Scitra-TUN version. Takes about 30 minutes.
 # Needs sudo (network namespaces). SCION_DIR, SCION_TOPOLOGY, WG_BUILD_TAGS and LOG_LEVEL (default
 # error) are passed on.
-# Usage: run_reference_benchmarks.sh --out DIR
+# Usage: run_reference_benchmarks.sh --out DIR [--same-as]
+# --same-as also measures against the reference Scitra-TUN in the source AS (no border router, no
+# path), in both runs; the overview then has the extra rows iperf_tcp_up_mbps_same_as,
+# iperf_tcp_down_mbps_same_as and cpu_ms_per_mbit_same_as.
 # Result: DIR/full and DIR/reference-client, each a run directory of run_benchmarks.sh, and
 # DIR/overview.tsv, which puts all targets side by side (see write_overview).
 # After each start it waits BENCH_SETTLE_SECONDS (default 120) so that SCION finishes building
@@ -15,14 +18,16 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 OUT_DIR=""
+SAME_AS_ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --out) OUT_DIR="${2:-}"; shift 2 ;;
-        *) echo "usage: $0 --out DIR" >&2; exit 2 ;;
+        --same-as) SAME_AS_ARGS=(--same-as); shift ;;
+        *) echo "usage: $0 --out DIR [--same-as]" >&2; exit 2 ;;
     esac
 done
 if [[ -z "$OUT_DIR" ]]; then
-    echo "usage: $0 --out DIR" >&2
+    echo "usage: $0 --out DIR [--same-as]" >&2
     exit 2
 fi
 
@@ -56,12 +61,12 @@ cd "$SCRIPT_DIR" || exit 1
 echo "== [1/3] Our translator in the client: full run =="
 sudo env "${ENV_ARGS[@]}" ./testenvironment.bash up || exit 1
 settle
-./run_benchmarks.sh --mode full --out "$OUT_DIR/full" || exit 1
+./run_benchmarks.sh --mode full "${SAME_AS_ARGS[@]}" --out "$OUT_DIR/full" || exit 1
 
 echo "== [2/3] Scitra-TUN in the client: reference run =="
 sudo env "${ENV_ARGS[@]}" ./testenvironment.bash up --scitra-client || exit 1
 settle
-./run_benchmarks.sh --mode quick --out "$OUT_DIR/reference-client" || exit 1
+./run_benchmarks.sh --mode quick "${SAME_AS_ARGS[@]}" --out "$OUT_DIR/reference-client" || exit 1
 
 echo "== [3/3] Stopping the environment =="
 sudo ./testenvironment.bash down

@@ -68,6 +68,7 @@ cleanup_client_scitra() {
             done
         fi
         ip netns exec "$CLIENT_NS" ip route del "$SOURCE_CONTROL_IP/32" via "${SERVER_VETH_IP%%/*}" dev "$CLIENT_VETH_IFACE" 2>/dev/null || true
+        ip netns exec "$CLIENT_NS" ip route del "$REFERENCE_SCITRA_IP/32" via "${SERVER_VETH_IP%%/*}" dev "$CLIENT_VETH_IFACE" 2>/dev/null || true
     fi
     rm -f "$SCITRA_CLIENT_PID_FILE" "$SCITRA_CLIENT_IP_FILE"
 }
@@ -217,9 +218,12 @@ verify_scion_data_plane_without_custom_translator() {
     log_success "Reference SCION data plane to Scitra-TUN works without the custom translator"
 }
 
-verify_reference_tcp_path_without_custom_translator() {
-    local target_mapped source_mapped_raw source_mapped
-    target_mapped="$(cat "$WEBSITE_IP_FILE")"
+# start_reference_scitra: starts the reference Scitra-TUN in $SERVER_NS on the address
+# $REFERENCE_SCITRA_IP of the WireGuard server interface and waits until its TUN interface carries
+# the mapped IPv6 address. It listens for the iperf3 and website ports, so it is also a same-AS
+# benchmark target for the translators (see run_benchmarks.sh --same-as).
+start_reference_scitra() {
+    local source_mapped_raw source_mapped
     source_mapped_raw="$(scion2ip "$SOURCE_IA,$REFERENCE_SCITRA_IP")"
     source_mapped="$(normalize_ipv6 "$source_mapped_raw")"
 
@@ -231,9 +235,10 @@ verify_reference_tcp_path_without_custom_translator() {
 
     ip netns exec "$SERVER_NS" bash -c "
         export SCION_DAEMON_ADDRESS='$SOURCE_DAEMON_ADDR'
-        nohup scitra-tun --interface '$WG_SERVER_IFACE' --address '$REFERENCE_SCITRA_IP' \
-            -d '$SOURCE_DAEMON_ADDR' \
-            --log-level "$SCITRA_LOG_LEVEL" \
+        nohup scitra-tun --interface '$WG_SERVER_IFACE' --address '$REFERENCE_SCITRA_IP' \\
+            -d '$SOURCE_DAEMON_ADDR' \\
+            --ports '$IPERF_PORT' --ports '$SCITRA_PORT' \\
+            --log-level '$SCITRA_LOG_LEVEL' \\
             > '$LOGS_DIR/reference-source-scitra.log' 2>&1 &
         echo \$! > '$REFERENCE_SCITRA_PID_FILE'
     "
@@ -244,6 +249,12 @@ verify_reference_tcp_path_without_custom_translator() {
         "ip netns exec '$SERVER_NS' ip link show '$SCITRA_TUN_IFACE' >/dev/null 2>&1"
     wait_for 10 "reference source mapped IPv6" \
         "namespace_has_ipv6 '$SERVER_NS' '$SCITRA_TUN_IFACE' '$source_mapped'"
+}
+
+verify_reference_tcp_path_without_custom_translator() {
+    local target_mapped
+    target_mapped="$(cat "$WEBSITE_IP_FILE")"
+    start_reference_scitra
 
     log_info "Reference TCP check: official Scitra-TUN -> SCION -> target Scitra-TUN -> HTTP"
     if ! ip netns exec "$SERVER_NS" curl -g -6 -fsS --connect-timeout 5 --max-time 15 \
@@ -278,6 +289,8 @@ start_client_scitra() {
         done
     fi
     ip netns exec "$CLIENT_NS" ip route replace "$SOURCE_CONTROL_IP/32" via "$gateway" dev "$CLIENT_VETH_IFACE"
+    # Same-AS benchmark target: the reference Scitra-TUN in Server, reached directly over the veth.
+    ip netns exec "$CLIENT_NS" ip route replace "$REFERENCE_SCITRA_IP/32" via "$gateway" dev "$CLIENT_VETH_IFACE"
 
     wait_for 10 "source SCION daemon from $CLIENT_NS" \
         "ip netns exec '$CLIENT_NS' bash -c '</dev/tcp/$SOURCE_DAEMON_IP/$SOURCE_DAEMON_PORT'"
@@ -353,7 +366,9 @@ case "${1:-}" in
             verify_reference_tcp_path_without_custom_translator
             log_success "Reference SCION + Scitra + HTTP path is READY and reference Scitra remains running; custom translator has not been tested"
         else
-            log_info "Skipping Server-side reference Scitra; --scitra-client starts the reference client in Client instead"
+            # No reference TCP check here, but the same-AS benchmark target needs the reference in Server.
+            start_reference_scitra
+            log_info "Reference Scitra-TUN in $SERVER_NS runs as same-AS benchmark target; --scitra-client starts the reference client in Client"
         fi
         ;;
     down) stop_scitra ;;
