@@ -178,8 +178,9 @@ func (m *Manager) ObserveTx(metadata PacketMetadata, packetLength int, egressKin
 // ObserveRx is the receive-side counterpart of ObserveTx: it increments the rx
 // counters of the matching flow or creates a new flow with local=Destination and
 // remote=Source (the packet came from the remote side).
-// NOTE: this function is currently not called from the production receive path
-// (device/receive.go), therefore RxPackets/RxBytes stay 0 in the UI.
+// NOTE: this function is not called from the production receive path
+// (device/receive.go); received packets are counted with AddRx and
+// AddRxForMetadata, which never create flows.
 func (m *Manager) ObserveRx(metadata PacketMetadata, packetLength int, egressKind EgressKind) (Snapshot, bool) {
 	key := newKey(metadata.IPVersion, metadata.Protocol, metadata.Source, metadata.Destination)
 
@@ -259,6 +260,37 @@ func (m *Manager) ObserveRx(metadata PacketMetadata, packetLength int, egressKin
 	snap := flow.snapshot()
 	created = &snap
 	return snap, true
+}
+
+// AddRx counts one received packet of n bytes on the flow with the given ID and
+// refreshes its lastSeen time. It returns false, and changes nothing, if no
+// such flow exists; it never creates a flow. Only atomic counters are touched,
+// under the read lock.
+func (m *Manager) AddRx(id ID, n int) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	flow, ok := m.flowsByID[id]
+	if !ok {
+		return false
+	}
+	flow.addRx(n)
+	return true
+}
+
+// AddRxForMetadata counts one received packet of n bytes on the existing flow
+// whose canonical Key matches the packet metadata (direction-independent, so a
+// reply finds the flow of the request). It returns the flow ID and true on a
+// hit; on a miss it returns false and creates nothing.
+func (m *Manager) AddRxForMetadata(metadata PacketMetadata, n int) (ID, bool) {
+	key := newKey(metadata.IPVersion, metadata.Protocol, metadata.Source, metadata.Destination)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	flow, ok := m.flowsByKey[key]
+	if !ok {
+		return 0, false
+	}
+	flow.addRx(n)
+	return flow.id, true
 }
 
 // GetByID returns a snapshot of the flow with the given ID, or false if unknown.
