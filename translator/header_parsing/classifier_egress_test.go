@@ -128,15 +128,6 @@ func TestClassifyIngressPlainVsSCION(t *testing.T) {
 	}
 }
 
-func TestIsNativeSCIONPort(t *testing.T) {
-	if !isNativeSCIONPort(DefaultSCIONEndhostPort) {
-		t.Fatal("30041 should be accepted")
-	}
-	if isNativeSCIONPort(8001) {
-		t.Fatal("8001 should not be accepted as native")
-	}
-}
-
 func TestIsTranslatedIngressPort(t *testing.T) {
 	if !IsTranslatedIngressPort(8000) {
 		t.Fatal("8000 should be allowed")

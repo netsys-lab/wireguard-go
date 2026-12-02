@@ -89,6 +89,14 @@ func (f *Flow) snapshot() Snapshot {
 	}
 }
 
+// addRx increments the rx counters by one packet of n bytes and sets lastSeen
+// to the current time. It only uses atomics, so it is safe under the read lock.
+func (f *Flow) addRx(n int) {
+	f.rxPackets.Add(1)
+	f.rxBytes.Add(uint64(n))
+	f.lastSeenNano.Store(time.Now().UnixNano())
+}
+
 // initSocket sets the socket tuple of a newly created flow. local/remote are
 // the endpoints from the app's point of view. Must be called before the flow
 // is published in the Manager maps.

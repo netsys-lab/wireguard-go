@@ -772,37 +772,6 @@ func (device *Device) RoutineReadFromTUN() {
 	}
 }
 
-/*
-func dummy_translation(b []byte, ipv int) {
-	fmt.Println("Dummy translation called")
-	switch ipv {
-	case 4:
-		header, err := ipv4.ParseHeader(b)
-		if err != nil {
-			fmt.Println("Error parsing IPv4 header:", err)
-			return
-		}
-		originalFlags := header.Flags
-		fmt.Println("IPv4 original flags:", originalFlags)
-		header.Flags |= ipv4.DontFragment
-		hdrBytes, _ := header.Marshal()
-		copy(b[:len(hdrBytes)], hdrBytes)
-
-	case 6:
-		header, err := ipv6.ParseHeader(b)
-		if err != nil {
-			fmt.Println("Error parsing IPv6 header:", err)
-			return
-		}
-		originalTC := header.TrafficClass
-		fmt.Println("IPv6 original TrafficClass:", originalTC)
-		b[1] = (b[1] & 0xF0) | ((b[1] ^ 0x01) & 0x0F)
-
-	}
-
-}
-*/
-
 func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
 	for {
 		select {

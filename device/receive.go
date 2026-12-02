@@ -436,7 +436,8 @@ func (device *Device) RoutineHandshake(id int) {
 // against existing flows (lookupSCIONFlow / lookupSCMPInfo) to restore mapped
 // packets to their original IPv6 form; native SCION passes unchanged, plain IP
 // skips SCION handling. Packets are finally written to the TUN device.
-// No flow is created or counted here (flowManager.ObserveRx is not called).
+// Received packets are counted on existing flows only (flow.Manager.AddRx);
+// no flow is created here.
 func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 	device := peer.device
 	defer func() {
@@ -526,6 +527,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 				if ingressClass == header_parsing.ClassPlainIP {
 					device.scionLog.Tracef(scionlog.ComponentFlow,
 						"[CLASSIFY-INGRESS] plain IP, skipping SCION handling")
+					device.countPlainRx(elem.packet)
 				} else {
 					// SCION transport: try SCMP first (informational and errors), then TCP/UDP
 					if scmpInfo, err := header_parsing.ExtractSCMPInfo(elem.packet); err == nil {
@@ -624,6 +626,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 								if snap.TrafficClass == flow.ClassNativeSCION {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] flow=%d class=native protocol=SCMP action=pass-unchanged", snap.ID)
 									// pass original packet unchanged to TUN
+									device.flowManager.AddRx(snap.ID, len(elem.packet))
 								} else if snap.TrafficClass == flow.ClassMappedSCION {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] hit flow=%d class=mapped proto=SCMP type=%v", snap.ID, scmpInfo.Type)
 									var restored []byte
@@ -684,6 +687,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									}
 									copy(elem.buffer[MessageTransportOffsetContent:], restored)
 									elem.packet = elem.buffer[MessageTransportOffsetContent : MessageTransportOffsetContent+len(restored)]
+									device.flowManager.AddRx(snap.ID, len(restored))
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCMP->ICMP6] flow=%d type=%v restored dst=%s id=%d", snap.ID, scmpInfo.Type, snap.LocalEndpoint.Addr.String(), snap.LocalEndpoint.Port)
 								}
 							case SCIONLookupMiss:
@@ -731,6 +735,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 								if snap.TrafficClass == flow.ClassNativeSCION {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] flow=%d class=native protocol=TCP/UDP action=pass-unchanged", snap.ID)
 									// pass original decrypted packet unchanged to TUN
+									device.flowManager.AddRx(snap.ID, len(elem.packet))
 								} else if snap.TrafficClass == flow.ClassMappedSCION {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] hit flow=%d class=mapped", snap.ID)
 									restored, err := scionTr.TranslateIngressWithFlow(elem.packet, snap.LocalEndpoint.Addr, snap.LocalEndpoint.Port, snap.RemoteEndpoint.Addr, snap.RemoteEndpoint.Port)
@@ -749,6 +754,7 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									}
 									copy(elem.buffer[MessageTransportOffsetContent:], restored)
 									elem.packet = elem.buffer[MessageTransportOffsetContent : MessageTransportOffsetContent+len(restored)]
+									device.flowManager.AddRx(snap.ID, len(restored))
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION->IP] flow=%d restored %s:%d -> %s:%d", snap.ID, snap.RemoteEndpoint.Addr.String(), snap.RemoteEndpoint.Port, snap.LocalEndpoint.Addr.String(), snap.LocalEndpoint.Port)
 								} else {
 									// Unclassified: fallback stateless
@@ -850,6 +856,8 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 						}
 					}
 				}
+			} else {
+				device.countPlainRx(elem.packet)
 			}
 
 			bufs = append(bufs, elem.buffer[:MessageTransportOffsetContent+len(elem.packet)])
@@ -880,4 +888,19 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 		bufs = bufs[:0]
 		device.PutInboundElementsContainer(elemsContainer)
 	}
+}
+
+// countPlainRx counts one received plain-IP packet on the existing flow that
+// matches its tuple (direction-independent). Packets that cannot be parsed or
+// match no flow are ignored; no flow is created. It does nothing if the device
+// has no flow manager.
+func (device *Device) countPlainRx(pkt []byte) {
+	if device.flowManager == nil {
+		return
+	}
+	md, err := flow.ParsePacketMetadata(pkt)
+	if err != nil {
+		return
+	}
+	device.flowManager.AddRxForMetadata(md, len(pkt))
 }

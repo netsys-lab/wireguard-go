@@ -696,3 +696,17 @@ func TestGetConcurrentWithRefreshNoRace(t *testing.T) {
 	wg.Wait()
 	pp.Close()
 }
+
+// TestPathPoolCloseIdempotent verifies that Close can be called repeatedly
+// and that IsClosed reports the state.
+func TestPathPoolCloseIdempotent(t *testing.T) {
+	pp := NewPathPool(&MockRetriever{}, noopLog)
+	if pp.IsClosed() {
+		t.Fatal("new pool must not be closed")
+	}
+	pp.Close()
+	pp.Close()
+	if !pp.IsClosed() {
+		t.Fatal("pool must be closed after Close")
+	}
+}

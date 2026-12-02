@@ -193,7 +193,7 @@ func TestParseUnsupportedProtocol(t *testing.T) {
 	packet := []byte{
 		0x45, 0x00, 0x00, 0x18,
 		0x00, 0x00, 0x40, 0x00,
-		0x40, 0x01, 0x00, 0x00,
+		0x40, 0x2f, 0x00, 0x00,
 		0x0a, 0x00, 0x00, 0x02,
 		0x0a, 0x00, 0x00, 0x03,
 		0xc0, 0x00, 0x01, 0xbb,
@@ -202,6 +202,45 @@ func TestParseUnsupportedProtocol(t *testing.T) {
 	_, err := ParsePacketMetadata(packet)
 	if err != ErrUnsupportedProto {
 		t.Fatalf("expected ErrUnsupportedProto, got %v", err)
+	}
+}
+
+// TestParseICMPv4Echo checks that an ICMPv4 echo request yields the identifier
+// as both ports and that other ICMP types yield port 0.
+func TestParseICMPv4Echo(t *testing.T) {
+	packet := []byte{
+		0x45, 0x00, 0x00, 0x1c,
+		0x00, 0x00, 0x40, 0x00,
+		0x40, 0x01, 0x00, 0x00,
+		0x0a, 0x00, 0x00, 0x02,
+		0x0a, 0x00, 0x00, 0x03,
+		0x08, 0x00, 0x00, 0x00,
+		0x12, 0x34, 0x00, 0x01,
+	}
+
+	md, err := ParsePacketMetadata(packet)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if md.IPVersion != 4 || md.Protocol != ProtocolICMPv4 {
+		t.Fatalf("got version %d protocol %d", md.IPVersion, md.Protocol)
+	}
+	if md.Source.Port != 0x1234 || md.Destination.Port != 0x1234 {
+		t.Fatalf("expected ports 0x1234, got %#x/%#x", md.Source.Port, md.Destination.Port)
+	}
+
+	packet[20] = 3 // destination unreachable: no identifier
+	md, err = ParsePacketMetadata(packet)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if md.Source.Port != 0 || md.Destination.Port != 0 {
+		t.Fatalf("expected ports 0, got %d/%d", md.Source.Port, md.Destination.Port)
+	}
+
+	if _, err := ParsePacketMetadata(packet[:24]); err != ErrTruncated {
+		// total length field (0x1c) exceeds the slice, so truncation is reported
+		t.Fatalf("expected ErrTruncated, got %v", err)
 	}
 }
 

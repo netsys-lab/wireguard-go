@@ -109,6 +109,8 @@ start_client() {
         export SCION_ENABLED=true
         export SCION_CONFIG_DIR='$SCION_CONFIG_DIR'
         export SCION_BOOTSTRAP_URL='$SCION_BOOTSTRAP_URL'
+        # The bootstrap server of the test environment speaks plain http.
+        export SCION_BOOTSTRAP_ALLOW_HTTP=1
         export WG_PPROF_ADDR='${WG_PPROF_ADDR:-}'
         export SCION_FAILOVER_DISABLE='${SCION_FAILOVER_DISABLE:-}'
         $policy_export

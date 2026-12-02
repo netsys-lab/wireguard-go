@@ -92,3 +92,35 @@ func TestPendingSCIONQueue_DifferentKeys(t *testing.T) {
 		t.Fatalf("expected 1 packet for key2, got %d", len(valid2))
 	}
 }
+
+// TestPendingQueueSweepsExpiredKeys checks that keys whose packets have all expired are removed
+// by the next Enqueue once maxAge has passed since the last sweep.
+func TestPendingQueueSweepsExpiredKeys(t *testing.T) {
+	q := NewPendingSCIONQueue(4, 20*time.Millisecond)
+
+	for i := 0; i < 3; i++ {
+		q.Enqueue(mustIA(t, 71, uint64(i+1)), mustIA(t, 64, 2), []byte{byte(i)}, true, 35000, 0)
+	}
+
+	time.Sleep(30 * time.Millisecond)
+	q.Enqueue(mustIA(t, 71, 4), mustIA(t, 64, 2), []byte{4}, true, 35000, 0)
+
+	if len(q.packets) != 1 {
+		t.Fatalf("expected 1 key after sweep, got %d", len(q.packets))
+	}
+}
+
+// TestPendingQueueCapsKeys checks that the number of distinct keys never exceeds
+// maxPendingKeys.
+func TestPendingQueueCapsKeys(t *testing.T) {
+	const limit = maxPendingKeys
+	q := NewPendingSCIONQueue(4, time.Minute)
+
+	for i := 0; i < limit+1; i++ {
+		q.Enqueue(mustIA(t, 71, uint64(i+1)), mustIA(t, 64, 2), []byte{1}, true, 35000, 0)
+	}
+
+	if len(q.packets) != limit {
+		t.Fatalf("expected %d keys, got %d", limit, len(q.packets))
+	}
+}

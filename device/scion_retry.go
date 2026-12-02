@@ -2,6 +2,7 @@ package device
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -80,8 +81,16 @@ func (device *Device) InitSCIONWithBootstrapRetry(
 
 		if bootstrapURL != "" {
 			bootstrapCtx, cancel := context.WithTimeout(ctx, options.BootstrapTimeout)
-			err := bootstrap.BootstrapFetch(bootstrapCtx, bootstrapURL, scionConfig.ConfigDir)
+			err := bootstrap.FetchWithOptions(bootstrapCtx, bootstrapURL,
+				scionConfig.ConfigDir, scionConfig.Bootstrap)
 			cancel()
+
+			if err != nil && isBootstrapTrustError(err) {
+				// Retrying cannot help: the user has to allow http or confirm the certificate.
+				err = fmt.Errorf("SCION bootstrap rejected the server: %w", err)
+				device.scionLog.Errorf(scionlog.ComponentInit, "%v", err)
+				return err
+			}
 
 			if err != nil {
 				lastErr = fmt.Errorf("SCION bootstrap attempt %d failed: %w", attempt, err)
@@ -127,4 +136,11 @@ func (device *Device) InitSCIONWithBootstrapRetry(
 	}
 
 	return fmt.Errorf("SCION init failed after %d attempts: %w", options.MaxAttempts, lastErr)
+}
+
+// isBootstrapTrustError reports whether err says the bootstrap server is not
+// trusted (http not allowed or certificate not accepted).
+func isBootstrapTrustError(err error) bool {
+	var untrusted *bootstrap.UntrustedCertificateError
+	return errors.Is(err, bootstrap.ErrHTTPNotAllowed) || errors.As(err, &untrusted)
 }

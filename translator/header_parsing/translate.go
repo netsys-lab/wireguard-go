@@ -626,7 +626,14 @@ func (t *Translator) TranslateEgress(pktData []byte, hostIP net.IP, hostPort int
 // before. The TCP and UDP payload is not copied before serialization: it
 // points into pktData (parseEgressHeaders) or into gopacket's own copy of
 // pktData, neither of which is changed afterwards.
-func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc, overrideFP string) ([]byte, *net.UDPAddr, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc, overrideFP string) (out []byte, nextHop *net.UDPAddr, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, nextHop, err = nil, nil, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(pktData) < 40 {
 		return nil, nil, errors.New("packet too short for IPv6")
 	}
@@ -652,16 +659,8 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 	// Preserve the IPv6 Flow Label as SCION FlowID
 	flowID := uint32(ip6.FlowLabel)
 
-	//Dummy FlowID for now
-	//flowID := uint32(0x86c8b) // Für IPv4
-	//flowID := uint32(0x71d6d) // Für IPv6
-
 	//Preserve Traffic Class
 	tc := ip6.TrafficClass
-
-	// Init Port variable
-	var DstPort int
-	var _ = DstPort // suppress unused var warning (DstPort used in other code paths)
 
 	// Outer UDP source port. Defaults to the well-known SCION end-host/
 	// dispatcher port, which is used for SCMP/ICMPv6 traffic that carries no
@@ -707,7 +706,7 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		return nil, nil, fmt.Errorf("path unavailable for dst IA: %w", err)
 	}
 
-	nextHop := selectedPath.UnderlayNextHop()
+	nextHop = selectedPath.UnderlayNextHop()
 
 	// TODO: NEEDS CHECKING
 	var dstHost net.IP
@@ -770,7 +769,6 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		}
 
 		//SrcPort = int(udp.SrcPort)
-		DstPort = int(udp.DstPort)
 
 		innerDstPort = uint16(udp.DstPort)
 		hasInnerDstPort = true
@@ -811,7 +809,6 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		l4nextHeader = slayers.L4TCP
 
 		//SrcPort = int(tcp.SrcPort)
-		DstPort = int(tcp.DstPort)
 
 		innerDstPort = uint16(tcp.DstPort)
 		hasInnerDstPort = true
@@ -1023,7 +1020,14 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 // returned unchanged as pktData itself. tunIP is not used. The TCP payload is
 // not copied before serialization: it points into gopacket's own copy of
 // pktData, which is not changed afterwards.
-func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) (out []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, err = nil, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(pktData) == 0 {
 		return nil, fmt.Errorf("empty packet")
 	}
@@ -1472,7 +1476,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 		}
 
 	}
-	out := cloneBytes(buf.Bytes())
+	out = cloneBytes(buf.Bytes())
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no packet serialized for l4Type=%T src=%s dst=%s", l4Layer, src, dst)
 	}
@@ -1495,7 +1499,14 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 // Flow (exact reverse: B:b -> A:a). The result is a newly allocated slice.
 // The TCP payload is not copied before serialization: it points into
 // gopacket's own copy of pktData, which is not changed afterwards.
-func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Addr, localPort uint16, remoteAddr netip.Addr, remotePort uint16) ([]byte, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Addr, localPort uint16, remoteAddr netip.Addr, remotePort uint16) (out []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			out, err = nil, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(pktData) == 0 {
 		return nil, fmt.Errorf("empty packet")
 	}

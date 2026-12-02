@@ -45,47 +45,54 @@ type aclRule struct {
 	predicate HopPredicate
 }
 
-// parseACL parses the ACL rule list from policy strings.
-// Each entry is "+ HopPredicate" or "- HopPredicate" or just "+" or "-".
+// parseACLRule parses a single ACL entry of the form "+ HopPredicate" or
+// "- HopPredicate". A bare "+" or "-" yields a wildcard predicate. It returns
+// an error if the entry has no leading "+" or "-" or if the hop predicate is
+// invalid; an empty entry is therefore also an error.
+func parseACLRule(rule string) (aclRule, error) {
+	rule = strings.TrimSpace(rule)
+
+	var allow bool
+	switch {
+	case strings.HasPrefix(rule, "+"):
+		allow = true
+	case strings.HasPrefix(rule, "-"):
+		allow = false
+	default:
+		return aclRule{}, fmt.Errorf("missing leading '+' or '-'")
+	}
+
+	predStr := strings.TrimSpace(rule[1:])
+	if predStr == "" {
+		// Bare "+" or "-": matches everything.
+		return aclRule{allow: allow, predicate: HopPredicate{}}, nil
+	}
+
+	hp, err := ParseHopPredicate(predStr)
+	if err != nil {
+		return aclRule{}, fmt.Errorf("hop predicate %q: %w", predStr, err)
+	}
+
+	return aclRule{allow: allow, predicate: hp}, nil
+}
+
+// parseACL parses the ACL rule list from policy strings. Empty entries are
+// skipped; entries that fail parseACLRule are logged and skipped.
 func parseACL(rules []string) []aclRule {
 	parsed := make([]aclRule, 0, len(rules))
 
 	for _, rule := range rules {
-		rule = strings.TrimSpace(rule)
-		if rule == "" {
+		if strings.TrimSpace(rule) == "" {
 			continue
 		}
 
-		var allow bool
-		var predStr string
-
-		if strings.HasPrefix(rule, "+") {
-			allow = true
-			predStr = strings.TrimSpace(rule[1:])
-		} else if strings.HasPrefix(rule, "-") {
-			allow = false
-			predStr = strings.TrimSpace(rule[1:])
-		} else {
-			logf("[PATHPOLICY] invalid ACL rule (no +/-): %q", rule)
-			continue
-		}
-
-		if predStr == "" {
-			// Bare "+" or "-": matches everything.
-			parsed = append(parsed, aclRule{
-				allow:     allow,
-				predicate: HopPredicate{}, // wildcard
-			})
-			continue
-		}
-
-		hp, err := ParseHopPredicate(predStr)
+		r, err := parseACLRule(rule)
 		if err != nil {
-			logf("[PATHPOLICY] invalid ACL hop predicate %q: %v", predStr, err)
+			logf("[PATHPOLICY] invalid ACL rule %q: %v", rule, err)
 			continue
 		}
 
-		parsed = append(parsed, aclRule{allow: allow, predicate: hp})
+		parsed = append(parsed, r)
 	}
 
 	return parsed

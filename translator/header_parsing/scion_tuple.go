@@ -25,7 +25,14 @@ type SCIONTuple struct {
 
 // ExtractSCIONTuple parses outer IPv4/UDP/SCION or IPv6/UDP/SCION and returns the SCION L4 identity.
 // It mirrors TranslateIngress outer parsing but only extracts the tuple.
-func ExtractSCIONTuple(packet []byte) (SCIONTuple, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func ExtractSCIONTuple(packet []byte) (tuple SCIONTuple, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			tuple, err = SCIONTuple{}, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(packet) < 20 {
 		return SCIONTuple{}, fmt.Errorf("packet too short")
 	}
@@ -162,7 +169,14 @@ type SCMPInfo struct {
 // ExtractSCMPInfo parses outer SCMP packet and returns SCMP informational identity.
 // For informational Echo/Traceroute, it extracts Identifier/Sequence and family.
 // For SCMP errors, it extracts quoted SCION tuple if present.
-func ExtractSCMPInfo(packet []byte) (SCMPInfo, error) {
+//
+// A panic while decoding the packet is recovered and returned as an error.
+func ExtractSCMPInfo(packet []byte) (info SCMPInfo, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			info, err = SCMPInfo{}, fmt.Errorf("panic while decoding packet: %v", r)
+		}
+	}()
 	if len(packet) < 20 {
 		return SCMPInfo{}, fmt.Errorf("packet too short")
 	}

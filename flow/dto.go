@@ -20,7 +20,7 @@ type FlowEndpointDTO struct {
 //   - LocalIP/RemoteIP:    direction-aware endpoints taken from the first packet.
 //   - EgressKind:          transport used ("ip", "scion", "unknown"), NOT the direction.
 //   - TrafficClass:        0=plain IP, 1=mapped SCION, 2=native SCION, 255=unclassified.
-//   - Tx*/Rx*:             counters; Rx* stays 0 as long as ObserveRx is not called.
+//   - Tx*/Rx*:             counters; Rx* counts received packets of existing flows.
 type FlowDTO struct {
 	ID           uint64          `json:"id"`
 	IPVersion    uint8           `json:"ipVersion"`

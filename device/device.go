@@ -6,6 +6,7 @@
 package device
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -396,6 +397,11 @@ func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger, scionConfig
 
 // We want the Bootstrapping for SCION to happen through the tunnel, so we need to create the device before we fetch and use it to create translator.
 // So we need a Function for the device, that creates the translator and does all that afterwards, Would that be called from the main.go?
+//
+// InitSCION creates the SCION retriever, path pool and translator and publishes
+// them on the device. It does nothing if SCION is disabled. It fails before
+// creating anything if the device is closed or SCION is already initialized,
+// and closes the retriever and the path pool if it aborts after creating them.
 func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	if !scionConfig.Enabled {
 		device.scionLog.Infof(scionlog.ComponentInit, "SCION disabled")
@@ -405,6 +411,19 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	if scionConfig.ConfigDir == "" {
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: enabled but no config dir")
 		return fmt.Errorf("SCION init failed: enabled but no config dir")
+	}
+
+	// Fail fast before any SCION resources are created.
+	device.ipcMutex.RLock()
+	closed, initialized := device.isClosed(), device.scionTranslator() != nil
+	device.ipcMutex.RUnlock()
+	if closed {
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: device is closed")
+		return fmt.Errorf("SCION init failed: device is closed")
+	}
+	if initialized {
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: translator already initialized")
+		return fmt.Errorf("SCION init failed: translator already initialized")
 	}
 
 	// Apply Android-provided log configuration if present.
@@ -482,12 +501,14 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 
 	if device.isClosed() {
 		_ = retriever.Close()
+		pathPool.Close()
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: device is closed")
 		return fmt.Errorf("SCION init failed: device is closed")
 	}
 
 	if device.scionTranslator() != nil {
 		_ = retriever.Close()
+		pathPool.Close()
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: translator already initialized")
 		return fmt.Errorf("SCION init failed: translator already initialized")
 	}
@@ -514,25 +535,7 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 		translator.SetPolicyEngine(policyEngine)
 	}
 
-	translator.SetPathOverrideResolver(func(pkt []byte, srcIA, dstIA addr.IA) string {
-		if device.flowManager == nil {
-			return ""
-		}
-		md, err := flow.ParsePacketMetadata(pkt)
-		if err != nil {
-			return ""
-		}
-		snap, ok := device.flowManager.GetByMetadata(md)
-		if !ok {
-			return ""
-		}
-		device.flowOverrideMu.RLock()
-		defer device.flowOverrideMu.RUnlock()
-		if device.flowOverrides == nil {
-			return ""
-		}
-		return device.flowOverrides[snap.ID]
-	})
+	translator.SetPathOverrideResolver(device.resolvePathOverride)
 
 	device.scionRetriever = retriever
 	failoverCfg := scionConfig.Failover
@@ -616,6 +619,9 @@ func (device *Device) RemoveAllPeers() {
 	device.peers.keyMap = make(map[NoisePublicKey]*Peer)
 }
 
+// Close shuts the device down: it closes the TUN device, removes all peers,
+// stops the workers and closes the SCION retriever and path pool, if any.
+// Calling Close on an already closed device does nothing.
 func (device *Device) Close() {
 	device.state.Lock()
 	defer device.state.Unlock()
@@ -649,6 +655,10 @@ func (device *Device) Close() {
 			device.log.Verbosef("SCION connector close failed: %v", err)
 		}
 		device.scionRetriever = nil
+	}
+
+	if pp := device.scionPathPool(); pp != nil {
+		pp.Close()
 	}
 
 	device.log.Verbosef("Device closed")
@@ -1027,12 +1037,60 @@ func protocolName(p uint8) string {
 	}
 }
 
+// Errors returned by SetFlowPathOverride. Their texts are the codes the
+// frontend receives, so they contain no quotes or other decoration.
+var (
+	ErrOverrideFlowNotFound       = errors.New("flow_not_found")
+	ErrOverrideNotSCION           = errors.New("not_scion_flow")
+	ErrOverrideNotMapped          = errors.New("not_mapped_flow")
+	ErrOverrideNoSCIONState       = errors.New("scion_state_unavailable")
+	ErrOverrideUnknownFingerprint = errors.New("unknown_fingerprint")
+	ErrOverrideNotRunning         = errors.New("tunnel_not_running")
+)
+
 // SetFlowPathOverride sets a manual override for a flow to use the path
 // identified by the given fingerprint. The override persists until explicitly
 // cleared with ClearFlowPathOverride.
+//
+// It is stored only if the flow exists, uses SCION egress, is a mapped SCION
+// flow with a remembered IA pair, and the fingerprint is in the path cache for
+// that IA pair. Checks run in this order: empty fingerprint ("empty
+// fingerprint"), missing flow manager or path pool (ErrOverrideNotRunning),
+// unknown flow (ErrOverrideFlowNotFound), non-SCION egress
+// (ErrOverrideNotSCION), non-mapped traffic class (ErrOverrideNotMapped),
+// missing IA state (ErrOverrideNoSCIONState), unknown fingerprint
+// (ErrOverrideUnknownFingerprint).
 func (device *Device) SetFlowPathOverride(flowID flow.ID, fingerprint string) error {
 	if fingerprint == "" {
 		return fmt.Errorf("empty fingerprint")
+	}
+	pool := device.scionPathPool()
+	if device.flowManager == nil || pool == nil {
+		return ErrOverrideNotRunning
+	}
+	snap, ok := device.flowManager.GetByID(flowID)
+	if !ok {
+		return ErrOverrideFlowNotFound
+	}
+	if snap.EgressKind != flow.EgressSCION {
+		return ErrOverrideNotSCION
+	}
+	if snap.TrafficClass != flow.ClassMappedSCION {
+		return ErrOverrideNotMapped
+	}
+	state, ok := device.getSCIONEgress(flowID)
+	if !ok {
+		return ErrOverrideNoSCIONState
+	}
+	known := false
+	for _, cp := range pool.GetCached(state.SrcIA, state.DstIA) {
+		if cp.Fingerprint == fingerprint {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return ErrOverrideUnknownFingerprint
 	}
 	device.flowOverrideMu.Lock()
 	defer device.flowOverrideMu.Unlock()
@@ -1300,4 +1358,28 @@ func formatUDPAddr(a *net.UDPAddr) string {
 		return ""
 	}
 	return a.String()
+}
+
+// resolvePathOverride returns the path fingerprint set through SetFlowPathOverride for the flow
+// that the IP packet pkt belongs to. It returns "" when there is no flow manager, when the packet
+// metadata cannot be parsed, when no known flow matches or when the flow has no override. The
+// IA arguments are unused.
+func (device *Device) resolvePathOverride(pkt []byte, srcIA, dstIA addr.IA) string {
+	if device.flowManager == nil {
+		return ""
+	}
+	md, err := flow.ParsePacketMetadata(pkt)
+	if err != nil {
+		return ""
+	}
+	snap, ok := device.flowManager.GetByMetadata(md)
+	if !ok {
+		return ""
+	}
+	device.flowOverrideMu.RLock()
+	defer device.flowOverrideMu.RUnlock()
+	if device.flowOverrides == nil {
+		return ""
+	}
+	return device.flowOverrides[snap.ID]
 }
