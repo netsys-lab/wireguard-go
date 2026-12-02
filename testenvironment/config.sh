@@ -178,7 +178,7 @@ export CLIENT_MODE_FILE="${CLIENT_MODE_FILE:-$STATE_DIR/client-mode}"
 # -----------------------------------------------------------------------------
 # Dependency management
 # -----------------------------------------------------------------------------
-export GO_VERSION="${GO_VERSION:-1.21.0}"
+export GO_VERSION="${GO_VERSION:-1.26.4}"
 if [[ -z "${GO_BIN:-}" ]]; then
     export GO_BIN="$(command -v go 2>/dev/null || true)"
 fi
