@@ -56,3 +56,40 @@ func TestBootstrapFetchSmallResponses(t *testing.T) {
 		t.Fatalf("topology.json = %q, want %q", got, topo)
 	}
 }
+
+// TestNormalizeBaseURL checks the accepted and rejected forms of a bootstrap
+// base address, in particular that a missing scheme defaults to https.
+func TestNormalizeBaseURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      string
+		want    string
+		wantErr string
+	}{
+		{name: "ip and port", in: "10.0.0.1:8042", want: "https://10.0.0.1:8042"},
+		{name: "host and port", in: "host.example:8042", want: "https://host.example:8042"},
+		{name: "host only", in: "host.example", want: "https://host.example"},
+		{name: "trimmed with slash", in: " https://h:1/ ", want: "https://h:1"},
+		{name: "http kept", in: "http://h:1", want: "http://h:1"},
+		{name: "unsupported scheme", in: "ftp://h", wantErr: "unsupported bootstrap scheme"},
+		{name: "empty", in: "", wantErr: "empty"},
+		{name: "missing host", in: "https://", wantErr: "missing host"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u, err := normalizeBaseURL(tt.in)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("normalizeBaseURL(%q) error = %v, want containing %q", tt.in, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normalizeBaseURL(%q) unexpected error: %v", tt.in, err)
+			}
+			if got := u.String(); got != tt.want {
+				t.Fatalf("normalizeBaseURL(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}

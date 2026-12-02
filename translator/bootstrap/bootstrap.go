@@ -20,6 +20,33 @@ const (
 	maxTRCBytes      = 64 << 10
 )
 
+// normalizeBaseURL parses a bootstrap base address. Surrounding whitespace and
+// trailing slashes are removed. An address without "://" gets the prefix
+// "https://" (so "host:8042" and "host" work). Only the schemes http and https
+// are accepted, and the address must contain a host. It returns an error for an
+// empty or invalid address.
+func normalizeBaseURL(raw string) (*url.URL, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, fmt.Errorf("bootstrap baseURL is empty")
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid bootstrap baseURL %q: %w", raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, fmt.Errorf("unsupported bootstrap scheme %q (want http/https)", u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("invalid bootstrap baseURL %q: missing host", raw)
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	return u, nil
+}
+
 // Matches bootstrap-server.py: /trcs returns [{"id":{"isd":..,"base_number":..,"serial_number":..}}]
 type trcListItem struct {
 	ID trcID `json:"id"`
@@ -37,28 +64,16 @@ type trcID struct {
 //	configDir/topology.json
 //	configDir/certs/ISD{isd}-B{base}-S{serial}.trc
 //
-// baseURL examples:
+// baseURL examples (an address without a scheme is treated as https):
 //
-//	http://10.0.0.1:8042
 //	https://bootstrap.example.org:443
+//	bootstrap.example.org:8042
+//	http://10.0.0.1:8042
 func BootstrapFetch(ctx context.Context, baseURL, configDir string) error {
-	baseURL = strings.TrimSpace(baseURL)
-	if baseURL == "" {
-		return fmt.Errorf("bootstrap baseURL is empty")
-	}
-	u, err := url.Parse(baseURL)
+	u, err := normalizeBaseURL(baseURL)
 	if err != nil {
-		return fmt.Errorf("invalid bootstrap baseURL %q: %w", baseURL, err)
+		return err
 	}
-	if u.Scheme == "" {
-		// allow "host:port" and treat as http
-		u.Scheme = "http"
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("unsupported bootstrap scheme %q (want http/https)", u.Scheme)
-	}
-	// normalize: remove trailing slash
-	u.Path = strings.TrimRight(u.Path, "/")
 	base := u.String()
 
 	// Ensure dirs exist
