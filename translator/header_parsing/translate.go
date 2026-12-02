@@ -613,6 +613,15 @@ func (t *Translator) TranslateEgress(pktData []byte, hostIP net.IP, hostPort int
 	return t.TranslateEgressWithOverride(pktData, hostIP, hostPort, getPath, "")
 }
 
+// TranslateEgressWithOverride translates the IPv6 packet pktData (UDP, TCP or
+// ICMPv6 to a SCION-mapped destination) into [outer IPv4 or IPv6 | UDP | SCION
+// | L4] and returns these bytes in a newly allocated slice together with the
+// underlay next hop. The path comes from getPath if it is not nil, otherwise
+// from the path pool, using overrideFP (or the override resolver if
+// overrideFP is empty) to pick a specific path. pktData is not changed. Port
+// rules are as described for TranslateEgress. The TCP and UDP payload is not
+// copied before serialization: it points into gopacket's own copy of pktData,
+// which is not changed afterwards.
 func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc, overrideFP string) ([]byte, *net.UDPAddr, error) {
 	if len(pktData) < 40 {
 		return nil, nil, errors.New("packet too short for IPv6")
@@ -715,7 +724,10 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 	nextHeader := ip6.NextHeader
 	var l4nextHeader slayers.L4ProtocolType
 
-	var scionBytes []byte
+	// scionBuf holds [SCION header | SCION L4 payload] until it is copied
+	// into the outer packet below; it never leaves this function.
+	scionBuf := getSerializeBuffer()
+	defer putSerializeBuffer(scionBuf)
 
 	switch nextHeader {
 	case layers.IPProtocolUDP:
@@ -740,12 +752,14 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		outerSrcPort = uint16(udp.SrcPort)
 
 		// --- FIX: Extract correct payload ---
+		// No copy: the payload points into the packet's own copy of pktData
+		// (gopacket.Default), which nothing changes before it is serialized.
 		var l4Payload []byte
 		if app := packet.ApplicationLayer(); app != nil {
-			l4Payload = append([]byte(nil), app.Payload()...) // copy
+			l4Payload = app.Payload()
 		}
 
-		scionBytes, err = BuildSCIONPacket(
+		err = buildSCIONPacketInto(scionBuf,
 			localISD, localASN, dstISD, dstASN,
 			srcHost, dstHost,
 			flowID, tc,
@@ -802,12 +816,21 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 			}
 		}
 
+		// No copy: the payload points into the packet's own copy of pktData
+		// (gopacket.Default), which nothing changes before it is serialized.
 		var l4Payload []byte
 		if app := packet.ApplicationLayer(); app != nil {
-			l4Payload = append([]byte(nil), app.Payload()...) // copy
+			l4Payload = app.Payload()
 		}
 
-		scionBytes, err = BuildSCIONPacket(localISD, localASN, dstISD, dstASN, srcHost, dstHost, flowID, tc, l4nextHeader, innerTCP, l4Payload, selectedPath, t.log)
+		err = buildSCIONPacketInto(scionBuf,
+			localISD, localASN, dstISD, dstASN,
+			srcHost, dstHost,
+			flowID, tc,
+			l4nextHeader, innerTCP, l4Payload,
+			selectedPath,
+			t.log,
+		)
 		if err != nil {
 			return nil, nil, fmt.Errorf("build scion packet failed: %w", err)
 		}
@@ -836,7 +859,7 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 			scmpPayload = buildSCMPEchoPayload(scmpTypeCode.Type(), icmp.Payload, ip6.SrcIP, t.log)
 		}
 
-		scionBytes, err = BuildSCIONPacket(
+		err = buildSCIONPacketInto(scionBuf,
 			localISD, localASN, dstISD, dstASN,
 			srcHost, dstHost,
 			flowID, tc,
@@ -853,10 +876,12 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 	}
 
 	//scionBytes = [ SCION header | SCION L4 payload ]
+	scionBytes := scionBuf.Bytes()
 
 	//Wrap Scion Bytes in IP and UDP before returning
 
-	buf := gopacket.NewSerializeBuffer()
+	buf := getSerializeBuffer()
+	defer putSerializeBuffer(buf)
 	opts := gopacket.SerializeOptions{
 		FixLengths:       true,
 		ComputeChecksums: true,
@@ -959,14 +984,21 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 	}
 
 	//Outer = [ IPv4 header | UDP header | SCION header | SCION L4 payload ]
-	//We need TCP Out the same
-	outer := buf.Bytes()
+	// Return a copy: buf goes back to the pool when this function returns.
+	outer := cloneBytes(buf.Bytes())
 
 	return outer, nextHop, nil
 
 }
 
-// SCION -> IPv6
+// TranslateIngress translates an outer IPv4 or IPv6 UDP packet carrying SCION
+// (UDP, TCP or SCMP) back into an IPv6 packet between the SCION-mapped source
+// and destination hosts and returns it in a newly allocated slice; for an SCMP
+// Echo Reply the destination may be restored from the echo stash. Packets
+// that are not UDP over IP, or whose SCION part cannot be decoded, are
+// returned unchanged as pktData itself. tunIP is not used. The TCP payload is
+// not copied before serialization: it points into gopacket's own copy of
+// pktData, which is not changed afterwards.
 func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, error) {
 	if len(pktData) == 0 {
 		return nil, fmt.Errorf("empty packet")
@@ -1111,7 +1143,8 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 			l4Payload = scmpPayload
 		case layers.LayerTypeTCP:
 			l4Layer = &tcp
-			l4Payload = append([]byte(nil), tcp.Payload...)
+			// No copy: see the comment on the fallback decode below.
+			l4Payload = tcp.Payload
 
 		case gopacket.LayerTypePayload:
 			//This will be the leftover case - No UDP or SCMP -> Can we assume it is TCP then?
@@ -1133,7 +1166,9 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 		}
 
 		l4Layer = &tcp
-		l4Payload = append([]byte(nil), tcp.Payload...)
+		// No copy: tcp.Payload points into the packet's own copy of pktData
+		// (gopacket.Default), which nothing changes before it is serialized.
+		l4Payload = tcp.Payload
 	}
 
 	// ---------------------------- Map SCION hosts -> IP -----------------------
@@ -1167,7 +1202,9 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 
 	// ---- Build IP Packet ----
 
-	buf := gopacket.NewSerializeBuffer()
+	// buf goes back to the pool on return; every result is a copy.
+	buf := getSerializeBuffer()
+	defer putSerializeBuffer(buf)
 
 	opts := gopacket.SerializeOptions{
 		ComputeChecksums: true,
@@ -1231,7 +1268,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 				return nil, fmt.Errorf("failed to serialize IPv4/UDP: %w", err)
 			}
 
-			out := buf.Bytes()
+			out := cloneBytes(buf.Bytes())
 			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv4/UDP serialization success len=%d", len(out))
 			return out, nil
 
@@ -1285,7 +1322,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 				return nil, fmt.Errorf("failed to serialize IPv4/TCP: %w", err)
 			}
 
-			out := buf.Bytes()
+			out := cloneBytes(buf.Bytes())
 			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv4/TCP serialization success len=%d", len(out))
 			return out, nil
 
@@ -1335,7 +1372,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 			); err != nil {
 				return nil, fmt.Errorf("failed to serialize IPv6: %w", err)
 			}
-			return buf.Bytes(), nil
+			return cloneBytes(buf.Bytes()), nil
 
 		case *layers.TCP:
 			//	l.SetNetworkLayerForChecksum(ip4)
@@ -1380,7 +1417,7 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 			); err != nil {
 				return nil, fmt.Errorf("failed to serialize IPv6: %w", err)
 			}
-			return buf.Bytes(), nil
+			return cloneBytes(buf.Bytes()), nil
 
 		case *layers.ICMPv6:
 			ip6.NextHeader = layers.IPProtocolICMPv6
@@ -1405,13 +1442,13 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 				return nil, fmt.Errorf("failed to serialize IPv6/ICMPv6: %w", err)
 			}
 
-			out := buf.Bytes()
+			out := cloneBytes(buf.Bytes())
 			t.log.Debugf(scionlog.ComponentPath, "[TRANSLATE-INGRESS] IPv6/ICMPv6 serialization success len=%d", len(out))
 			return out, nil
 		}
 
 	}
-	out := buf.Bytes()
+	out := cloneBytes(buf.Bytes())
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no packet serialized for l4Type=%T src=%s dst=%s", l4Layer, src, dst)
 	}
@@ -1431,7 +1468,9 @@ func (t *Translator) TranslateIngress(pktData []byte, tunIP net.IP) ([]byte, err
 // Restored IP dst = localAddr:localPort (Flow.LocalEndpoint)
 // It parses the outer SCION transport and rebuilds the inner IP packet with
 // the original endpoints, preserving TCP/UDP ports and checksums from the
-// Flow (exact reverse: B:b -> A:a).
+// Flow (exact reverse: B:b -> A:a). The result is a newly allocated slice.
+// The TCP payload is not copied before serialization: it points into
+// gopacket's own copy of pktData, which is not changed afterwards.
 func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Addr, localPort uint16, remoteAddr netip.Addr, remotePort uint16) ([]byte, error) {
 	if len(pktData) == 0 {
 		return nil, fmt.Errorf("empty packet")
@@ -1497,14 +1536,17 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			return nil, fmt.Errorf("SCMP not restorable via Flow")
 		case layers.LayerTypeTCP:
 			l4Layer = &tcp
-			l4Payload = append([]byte(nil), tcp.Payload...)
+			// No copy: tcp.Payload points into the packet's own copy of
+			// pktData (gopacket.Default), which nothing changes before it is
+			// serialized.
+			l4Payload = tcp.Payload
 		}
 	}
 	if l4Layer == nil && scn.NextHdr == slayers.L4TCP {
 		raw := []byte(pld)
 		if err := tcp.DecodeFromBytes(raw, gopacket.NilDecodeFeedback); err == nil {
 			l4Layer = &tcp
-			l4Payload = append([]byte(nil), tcp.Payload...)
+			l4Payload = tcp.Payload // no copy, as above
 		}
 	}
 	if l4Layer == nil {
@@ -1540,7 +1582,9 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 	}
 	t.log.Debugf(scionlog.ComponentPath, "[SCION->IP] flow restore src=%s:%d dst=%s:%d", ipString(srcIP), remotePort, ipString(dstIP), localPort)
 	// Build inner IPv6 (or IPv4 if both are v4? For now always IPv6 as per current architecture, but support both)
-	buf := gopacket.NewSerializeBuffer()
+	// buf goes back to the pool on return; every result is a copy.
+	buf := getSerializeBuffer()
+	defer putSerializeBuffer(buf)
 	opts := gopacket.SerializeOptions{ComputeChecksums: true, FixLengths: true}
 	// Decide IPv4 vs IPv6 inner based on restored addresses
 	isV4 := srcIP != nil && srcIP.To4() != nil && dstIP != nil && dstIP.To4() != nil
@@ -1555,7 +1599,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 				return nil, fmt.Errorf("serialize inner IPv4 UDP packet: %w", err)
 			}
 			_ = l
-			return buf.Bytes(), nil
+			return cloneBytes(buf.Bytes()), nil
 		case *layers.TCP:
 			ip4.Protocol = layers.IPProtocolTCP
 			inner := &layers.TCP{SrcPort: layers.TCPPort(remotePort), DstPort: layers.TCPPort(localPort), Seq: tcp.Seq, Ack: tcp.Ack, SYN: tcp.SYN, ACK: tcp.ACK, FIN: tcp.FIN, RST: tcp.RST, PSH: tcp.PSH, URG: tcp.URG, ECE: tcp.ECE, CWR: tcp.CWR, NS: tcp.NS, Window: tcp.Window, Options: tcp.Options}
@@ -1563,7 +1607,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			if err := gopacket.SerializeLayers(buf, opts, ip4, inner, gopacket.Payload(l4Payload)); err != nil {
 				return nil, fmt.Errorf("serialize inner IPv4 TCP packet: %w", err)
 			}
-			return buf.Bytes(), nil
+			return cloneBytes(buf.Bytes()), nil
 		}
 	} else {
 		ip6 := &layers.IPv6{Version: 6, SrcIP: srcIP, DstIP: dstIP, HopLimit: 64, FlowLabel: scn.FlowID, TrafficClass: scn.TrafficClass}
@@ -1575,7 +1619,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			if err := gopacket.SerializeLayers(buf, opts, ip6, innerUDP, gopacket.Payload(l4Payload)); err != nil {
 				return nil, fmt.Errorf("serialize inner IPv6 UDP packet: %w", err)
 			}
-			return buf.Bytes(), nil
+			return cloneBytes(buf.Bytes()), nil
 		case *layers.TCP:
 			ip6.NextHeader = layers.IPProtocolTCP
 			innerTCP := &layers.TCP{SrcPort: layers.TCPPort(remotePort), DstPort: layers.TCPPort(localPort), Seq: tcp.Seq, Ack: tcp.Ack, SYN: tcp.SYN, ACK: tcp.ACK, FIN: tcp.FIN, RST: tcp.RST, PSH: tcp.PSH, URG: tcp.URG, ECE: tcp.ECE, CWR: tcp.CWR, NS: tcp.NS, Window: tcp.Window, Options: tcp.Options}
@@ -1590,7 +1634,7 @@ func (t *Translator) TranslateIngressWithFlow(pktData []byte, localAddr netip.Ad
 			if err := gopacket.SerializeLayers(buf, opts, ip6, innerTCP, gopacket.Payload(l4Payload)); err != nil {
 				return nil, fmt.Errorf("serialize inner IPv6 TCP packet: %w", err)
 			}
-			return buf.Bytes(), nil
+			return cloneBytes(buf.Bytes()), nil
 		}
 	}
 	return nil, fmt.Errorf("unsupported L4 for restore")
@@ -1774,12 +1818,17 @@ func buildSCMPEchoPayload(scmpType slayers.SCMPType, raw []byte, srcIP net.IP, l
 	}
 
 	echo := &slayers.SCMPEcho{Identifier: echoID, SeqNumber: seq}
-	buf := gopacket.NewSerializeBuffer()
+	buf := getSerializeBuffer()
+	defer putSerializeBuffer(buf)
 	if err := echo.SerializeTo(buf, gopacket.SerializeOptions{}); err != nil {
 		log.Infof(scionlog.ComponentPath, "[ICMP6->SCMP] error: SCMPEcho serialize failed err=%v", err)
 		return raw
 	}
-	return append(buf.Bytes(), data...)
+	hdr := buf.Bytes()
+	out := make([]byte, len(hdr)+len(data))
+	copy(out, hdr)
+	copy(out[len(hdr):], data)
+	return out
 }
 
 // restoreICMPv6EchoID rebuilds the ICMPv6 echo payload of an SCMP Echo Reply
@@ -1928,7 +1977,10 @@ func translateSCMPTypeCodeToICMPv6(scmpTypeCode slayers.SCMPTypeCode, log *scion
 	return out
 }
 
-// SCMP -> ICMPv6 translation
+// scmpToICMP serializes an ICMPv6 message with the type and code translated
+// from scmp and scionPayload as its body and would return it in a newly
+// allocated slice. It asks gopacket to compute the checksum without setting a
+// network layer for it, so serialization fails and it returns an error.
 func scmpToICMP(scmp *slayers.SCMP, scionPayload []byte, log *scionlog.Logger) ([]byte, error) {
 	icmpTypeCode := translateSCMPTypeCodeToICMPv6(scmp.TypeCode, log)
 
@@ -1941,7 +1993,8 @@ func scmpToICMP(scmp *slayers.SCMP, scionPayload []byte, log *scionlog.Logger) (
 		payload = scionPayload
 	}
 
-	buf := gopacket.NewSerializeBuffer()
+	buf := getSerializeBuffer()
+	defer putSerializeBuffer(buf)
 	opts := gopacket.SerializeOptions{
 		FixLengths:       true,
 		ComputeChecksums: true,
@@ -1951,7 +2004,7 @@ func scmpToICMP(scmp *slayers.SCMP, scionPayload []byte, log *scionlog.Logger) (
 		return nil, fmt.Errorf("failed to serialize ICMPv6: %w", err)
 	}
 
-	return buf.Bytes(), nil
+	return cloneBytes(buf.Bytes()), nil
 }
 
 // IsSCIONMapped returns true if ip is in fc00::/8
@@ -1984,7 +2037,11 @@ func UnmapIPv6(ip net.IP, subnetBits uint) (
 	return addr_translation.UnmapIPv6(ip, subnetBits)
 }
 
-// This only return scion bytes
+// BuildSCIONPacket serializes [SCION header | L4 header | l4Payload] for the
+// given IAs, hosts and path and returns only these bytes, without an outer
+// IP/UDP header, in a newly allocated slice. It works like
+// buildSCIONPacketInto with a pooled serialize buffer and returns the same
+// errors.
 func BuildSCIONPacket(
 	localISD uint16,
 	localASN uint64,
@@ -2000,6 +2057,44 @@ func BuildSCIONPacket(
 	selectedpath snet.Path,
 	log *scionlog.Logger,
 ) ([]byte, error) {
+	buf := getSerializeBuffer()
+	defer putSerializeBuffer(buf)
+	if err := buildSCIONPacketInto(buf,
+		localISD, localASN, dstISD, dstASN,
+		srcHost, dstHost,
+		flowID, tc,
+		nextHeader, l4layer, l4Payload,
+		selectedpath, log,
+	); err != nil {
+		return nil, err
+	}
+	return cloneBytes(buf.Bytes()), nil
+}
+
+// buildSCIONPacketInto serializes [SCION header | L4 header | l4Payload] for
+// the given IAs, hosts and path into buf, replacing its previous content,
+// without an outer IP/UDP header. For UDP gopacket computes the checksum; for
+// TCP and SCMP the checksum is computed here over the SCION pseudo header, the
+// L4 header and l4Payload and stored in l4layer, whose fields are also changed
+// by serialization. It returns an error for an invalid destination IA or host
+// address, a path that cannot be set, or an L4 layer other than *slayers.UDP,
+// *layers.TCP or *slayers.SCMP; buf may then hold partial data.
+func buildSCIONPacketInto(
+	buf gopacket.SerializeBuffer,
+	localISD uint16,
+	localASN uint64,
+	dstISD uint16,
+	dstASN uint64,
+	srcHost net.IP,
+	dstHost net.IP,
+	flowID uint32,
+	tc uint8,
+	nextHeader slayers.L4ProtocolType,
+	l4layer gopacket.SerializableLayer,
+	l4Payload []byte,
+	selectedpath snet.Path,
+	log *scionlog.Logger,
+) error {
 	log.Infof(scionlog.ComponentPath, "[BUILD-SCION] enter srcIA=%d-%d dstIA=%d-%d srcHost=%s dstHost=%s flowID=%d trafficClass=%d nextHeader=%v l4Type=%T payloadLen=%d selectedPathType=%T",
 		localISD,
 		localASN,
@@ -2019,7 +2114,7 @@ func BuildSCIONPacket(
 
 	dstIA, err := addr.IAFrom(addr.ISD(dstISD), addr.AS(dstASN))
 	if err != nil {
-		return nil, fmt.Errorf("invalid dst IA: %w", err)
+		return fmt.Errorf("invalid dst IA: %w", err)
 	}
 	srcIA := addr.MustIAFrom(addr.ISD(localISD), addr.AS(localASN))
 
@@ -2037,12 +2132,12 @@ func BuildSCIONPacket(
 	// Convert net.IP to netip.Addr
 	srcAddr, err := ipToNetip(srcHost)
 	if err != nil {
-		return nil, fmt.Errorf("convert srcHost: %w", err)
+		return fmt.Errorf("convert srcHost: %w", err)
 	}
 
 	dstAddr, err := ipToNetip(dstHost)
 	if err != nil {
-		return nil, fmt.Errorf("convert dstHost: %w", err)
+		return fmt.Errorf("convert dstHost: %w", err)
 	}
 
 	pkt.SetSrcAddr(addr.HostIP(srcAddr))
@@ -2058,7 +2153,7 @@ func BuildSCIONPacket(
 	dp := selectedpath.Dataplane()
 	if dp != nil {
 		if err := dp.SetPath(pkt); err != nil {
-			return nil, fmt.Errorf("set dataplane selectedpath: %w", err)
+			return fmt.Errorf("set dataplane selectedpath: %w", err)
 		}
 	} else {
 		pkt.PathType = empty.PathType
@@ -2073,10 +2168,8 @@ func BuildSCIONPacket(
 	//pkt.PayloadLen = uint16(len(l4Payload))
 
 	if pkt.PathType != 0 && pkt.Path == nil {
-		return nil, fmt.Errorf("SCION header has PathType=%v but Path=nil", pkt.PathType)
+		return fmt.Errorf("SCION header has PathType=%v but Path=nil", pkt.PathType)
 	}
-
-	buf := gopacket.NewSerializeBuffer()
 
 	// --- set L4 checksum using SCION as the network layer ---
 	switch l := l4layer.(type) {
@@ -2094,7 +2187,7 @@ func BuildSCIONPacket(
 			l4layer,
 			gopacket.Payload(l4Payload),
 		); err != nil {
-			return nil, fmt.Errorf("failed to serialize SCION+L4: %w", err)
+			return fmt.Errorf("failed to serialize SCION+L4: %w", err)
 		}
 
 	case *layers.TCP:
@@ -2104,34 +2197,16 @@ func BuildSCIONPacket(
 
 		// 1) Header ohne Checksum serialisieren
 		l.Checksum = 0
-		hdrbuf := gopacket.NewSerializeBuffer()
-
-		if err := l.SerializeTo(hdrbuf, gopacket.SerializeOptions{
-			FixLengths:       true,  // setzt DataOffset korrekt
-			ComputeChecksums: false, // wir rechnen selbst
-		}); err != nil {
-			return nil, fmt.Errorf("serialize TCP for checksum: %w", err)
-		}
-		tcpBytes := hdrbuf.Bytes()
-
-		upperLen := uint16(len(tcpBytes) + len(l4Payload)) // TCP-Header + Payload
-
-		pseudo, err := buildSCIONPseudoHeader(
+		cksum, err := scionL4Checksum(
+			"TCP", l, l4Payload,
 			srcIA, dstIA,
 			srcHost, dstHost,
-			upperLen,
 			nextHeader, // = slayers.L4TCP
 		)
 		if err != nil {
-			return nil, fmt.Errorf("build SCION TCP pseudo header: %w", err)
+			return err
 		}
-
-		bufForCksum := make([]byte, 0, len(pseudo)+len(tcpBytes)+len(l4Payload))
-		bufForCksum = append(bufForCksum, pseudo...)
-		bufForCksum = append(bufForCksum, tcpBytes...)
-		bufForCksum = append(bufForCksum, l4Payload...)
-
-		l.Checksum = checksum16(bufForCksum)
+		l.Checksum = cksum
 
 		// 4) NOW build the actual SCION packet: [SCION header | TCP | payload]
 		//scionBuf := gopacket.NewSerializeBuffer()
@@ -2145,7 +2220,7 @@ func BuildSCIONPacket(
 			l,
 			gopacket.Payload(l4Payload),
 		); err != nil {
-			return nil, fmt.Errorf("serialize SCION/TCP: %w", err)
+			return fmt.Errorf("serialize SCION/TCP: %w", err)
 		}
 
 	case *slayers.SCMP:
@@ -2159,114 +2234,223 @@ func BuildSCIONPacket(
 			ComputeChecksums: false,
 		}
 
-		hdrbuf := gopacket.NewSerializeBuffer()
-		if err := l.SerializeTo(hdrbuf, gopacket.SerializeOptions{
-			FixLengths:       true,
-			ComputeChecksums: false,
-		}); err != nil {
-			return nil, fmt.Errorf("serialize SCMP for checksum: %w", err)
-		}
-		scmpBytes := hdrbuf.Bytes()
-
-		upperLen := uint16(len(scmpBytes) + len(l4Payload))
-
-		pseudo, err := buildSCIONPseudoHeader(
+		cksum, err := scionL4Checksum(
+			"SCMP", l, l4Payload,
 			srcIA, dstIA,
 			srcHost, dstHost,
-			upperLen,
 			slayers.L4SCMP,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("build SCION SCMP pseudo header: %w", err)
+			return err
 		}
-
-		bufForCksum := make([]byte, 0, len(pseudo)+len(scmpBytes)+len(l4Payload))
-		bufForCksum = append(bufForCksum, pseudo...)
-		bufForCksum = append(bufForCksum, scmpBytes...)
-		bufForCksum = append(bufForCksum, l4Payload...)
-
-		l.Checksum = checksum16(bufForCksum)
+		l.Checksum = cksum
 
 		if err := gopacket.SerializeLayers(buf, opts,
 			pkt,
 			l4layer,
 			gopacket.Payload(l4Payload),
 		); err != nil {
-			return nil, fmt.Errorf("failed to serialize SCION+SCMP: %w", err)
+			return fmt.Errorf("failed to serialize SCION+SCMP: %w", err)
 		}
 
 	default:
 		// If you ever pass something else, checksums won’t be computed correctly.
-		return nil, fmt.Errorf("unsupported L4 layer type %T; expected *slayers.UDP or *layers.TCP", l4layer)
+		return fmt.Errorf("unsupported L4 layer type %T; expected *slayers.UDP or *layers.TCP",
+			l4layer)
 	}
 
 	//SetNetworkLayerForChecmsum only accepts *layers.IPv4 or IPv6? Does not work with *slyers.SCION for pkt.
 
 	//---------------------------------------------------------------------------------------------------------
 
-	out := buf.Bytes()
-	return out, nil
+	return nil
 }
 
 // -------------------------------------------- CHECKSUM ----------------------------------------
 //https://datatracker.ietf.org/doc/html/rfc1624
 
 // checksum16 computes the standard 16-bit ones-complement checksum
-// used for IP/UDP/TCP.
+// used for IP/UDP/TCP over data.
 func checksum16(data []byte) uint16 {
-	var sum uint32
-	for i := 0; i+1 < len(data); i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(data[i:]))
+	var c checksum16State
+	c.write(data)
+	return c.sum()
+}
+
+// checksum16State accumulates the 16-bit ones-complement checksum over data
+// passed in several pieces. The result equals checksum16 over the
+// concatenation of all pieces: a trailing odd byte of one piece is paired
+// with the first byte of the next one. The zero value is ready to use.
+type checksum16State struct {
+	total  uint32
+	odd    byte
+	hasOdd bool
+}
+
+// write adds data to the checksum. It does not keep a reference to data.
+func (c *checksum16State) write(data []byte) {
+	if len(data) == 0 {
+		return
 	}
-	if len(data)%2 == 1 {
-		sum += uint32(data[len(data)-1]) << 8
+	sum := uint64(c.total)
+	if c.hasOdd {
+		sum += uint64(c.odd)<<8 | uint64(data[0])
+		data = data[1:]
+		c.hasOdd = false
 	}
-	for (sum >> 16) != 0 {
+	for len(data) >= 2 {
+		sum += uint64(binary.BigEndian.Uint16(data))
+		data = data[2:]
+	}
+	if len(data) == 1 {
+		c.odd = data[0]
+		c.hasOdd = true
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	c.total = uint32(sum)
+}
+
+// sum returns the checksum of all data written so far. A pending odd byte is
+// padded with a zero byte. It does not change the state.
+func (c *checksum16State) sum() uint16 {
+	sum := c.total
+	if c.hasOdd {
+		sum += uint32(c.odd) << 8
+	}
+	for sum>>16 != 0 {
 		sum = (sum & 0xffff) + (sum >> 16)
 	}
 	return ^uint16(sum)
 }
 
-// buildSCIONPseudoHeader builds the SCION pseudo header for IPv4 and IPv6
-// host addresses, according to the spec:
-//
-//	DstISD(2) | DstAS(4) | SrcISD(2) | SrcAS(4) |
-//	DstHost | SrcHost | UpperLen(4) | zero(3) | NextHdr(1)
+// serializeBufferPool holds gopacket serialize buffers for reuse in the
+// translator. A buffer taken with getSerializeBuffer is empty; a slice from
+// its Bytes must not be used after the buffer is returned with
+// putSerializeBuffer.
+var serializeBufferPool = sync.Pool{
+	New: func() any {
+		return gopacket.NewSerializeBufferExpectedSize(2048, 0)
+	},
+}
+
+// getSerializeBuffer returns an empty serialize buffer from
+// serializeBufferPool.
+func getSerializeBuffer() gopacket.SerializeBuffer {
+	buf := serializeBufferPool.Get().(gopacket.SerializeBuffer)
+	_ = buf.Clear()
+	return buf
+}
+
+// putSerializeBuffer clears buf and returns it to serializeBufferPool. The
+// caller must not use buf or any slice from buf.Bytes afterwards.
+func putSerializeBuffer(buf gopacket.SerializeBuffer) {
+	_ = buf.Clear()
+	serializeBufferPool.Put(buf)
+}
+
+// cloneBytes returns a newly allocated copy of b with the same length.
+func cloneBytes(b []byte) []byte {
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
+}
+
+// scionL4Checksum returns the ones-complement checksum of the SCION pseudo
+// header, the serialized L4 header l and payload, with l serialized as is
+// (lengths fixed, checksum field not computed, so the caller sets it to zero
+// first). It serializes l into a pooled buffer and adds the three parts to
+// the checksum one after another without joining them. It returns an error,
+// naming proto, if l cannot be serialized or the host addresses are invalid.
+func scionL4Checksum(
+	proto string,
+	l gopacket.SerializableLayer,
+	payload []byte,
+	srcIA, dstIA addr.IA,
+	srcHost, dstHost net.IP,
+	nextHdr slayers.L4ProtocolType,
+) (uint16, error) {
+	hdrbuf := getSerializeBuffer()
+	defer putSerializeBuffer(hdrbuf)
+	if err := l.SerializeTo(hdrbuf, gopacket.SerializeOptions{
+		FixLengths:       true,
+		ComputeChecksums: false,
+	}); err != nil {
+		return 0, fmt.Errorf("serialize %s for checksum: %w", proto, err)
+	}
+	hdr := hdrbuf.Bytes()
+
+	var pseudo [scionPseudoHeaderMaxLen]byte
+	n, err := writeSCIONPseudoHeader(
+		pseudo[:],
+		srcIA, dstIA,
+		srcHost, dstHost,
+		uint16(len(hdr)+len(payload)),
+		nextHdr,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("build SCION %s pseudo header: %w", proto, err)
+	}
+
+	var c checksum16State
+	c.write(pseudo[:n])
+	c.write(hdr)
+	c.write(payload)
+	return c.sum(), nil
+}
+
+// scionPseudoHeaderMaxLen is the length of the SCION pseudo header with two
+// IPv6 host addresses, the longest one writeSCIONPseudoHeader produces.
+const scionPseudoHeaderMaxLen = 8 + 8 + 32 + 4 + 4
+
+// buildSCIONPseudoHeader returns the SCION pseudo header written by
+// writeSCIONPseudoHeader in a newly allocated slice of exactly its length.
 func buildSCIONPseudoHeader(
 	srcIA, dstIA addr.IA,
 	srcHost, dstHost net.IP,
 	upperLen uint16,
 	nextHdr slayers.L4ProtocolType,
 ) ([]byte, error) {
-
-	src4 := srcHost.To4()
-	dst4 := dstHost.To4()
-
-	var hostPart []byte
-	switch {
-	case src4 != nil && dst4 != nil:
-		// IPv4 hosts: 4+4 bytes
-		hostPart = make([]byte, 8)
-		copy(hostPart[0:4], dst4)
-		copy(hostPart[4:8], src4)
-	default:
-		// IPv6 hosts: use full 16-byte addresses
-		src16 := srcHost.To16()
-		dst16 := dstHost.To16()
-		if src16 == nil || dst16 == nil {
-			return nil, fmt.Errorf("buildSCIONUDPPseudoHeader: invalid host IPs")
-		}
-		hostPart = make([]byte, 32)
-		copy(hostPart[0:16], dst16)
-		copy(hostPart[16:32], src16)
+	var b [scionPseudoHeaderMaxLen]byte
+	n, err := writeSCIONPseudoHeader(b[:], srcIA, dstIA, srcHost, dstHost, upperLen, nextHdr)
+	if err != nil {
+		return nil, err
 	}
+	return append([]byte(nil), b[:n]...), nil
+}
 
-	/// base: dstIA(8) + srcIA(8) + hostPart + upperLen(4) + zero(3)/nextHdr(1)
-	baseLen := 8 + 8 + len(hostPart) + 4 + 4
-	b := make([]byte, baseLen)
+// writeSCIONPseudoHeader writes the SCION pseudo header for IPv4 and IPv6
+// host addresses into out and returns the number of bytes written:
+//
+//	DstISD(2) | DstAS(6) | SrcISD(2) | SrcAS(6) |
+//	DstHost | SrcHost | UpperLen(4) | zero(3) | NextHdr(1)
+//
+// Both hosts are written as 4-byte addresses when both are IPv4, otherwise as
+// 16-byte addresses (40 or 56 bytes in total). It returns an error if a host
+// address is invalid or out is too short; out is then left unchanged.
+func writeSCIONPseudoHeader(
+	out []byte,
+	srcIA, dstIA addr.IA,
+	srcHost, dstHost net.IP,
+	upperLen uint16,
+	nextHdr slayers.L4ProtocolType,
+) (int, error) {
+	src, dst := srcHost.To4(), dstHost.To4()
+	if src == nil || dst == nil {
+		src, dst = srcHost.To16(), dstHost.To16()
+		if src == nil || dst == nil {
+			return 0, fmt.Errorf("buildSCIONUDPPseudoHeader: invalid host IPs")
+		}
+	}
+	n := 8 + 8 + len(dst) + len(src) + 4 + 4
+	if len(out) < n {
+		return 0, fmt.Errorf("write SCION pseudo header: buffer has %d bytes, need %d",
+			len(out), n)
+	}
+	b := out[:n]
 
 	off := 0
-
 	binary.BigEndian.PutUint16(b[off:], uint16(dstIA.ISD()))
 	off += 2
 	putAS48(b[off:off+6], dstIA.AS())
@@ -2278,10 +2462,10 @@ func buildSCIONPseudoHeader(
 	off += 6
 
 	// Host addresses
-	copy(b[off:], hostPart)
-	off += len(hostPart)
+	off += copy(b[off:], dst)
+	off += copy(b[off:], src)
 
-	// Upper-layer length (UDP header + payload)
+	// Upper-layer length (L4 header + payload)
 	binary.BigEndian.PutUint32(b[off:], uint32(upperLen))
 	off += 4
 
@@ -2291,7 +2475,7 @@ func buildSCIONPseudoHeader(
 	b[off+2] = 0
 	b[off+3] = byte(nextHdr)
 
-	return b, nil
+	return n, nil
 }
 
 func computeMSS(ipMTU int) uint16 {
