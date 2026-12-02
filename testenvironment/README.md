@@ -131,6 +131,19 @@ Expected result: `Results: 7 passed, 0 failed.`
 
 ## 5. Benchmarks
 
+### Topology and machine load
+
+Benchmarks need an idle machine: the SCION infrastructure of the large ring topology (`topology/scion-ring-3isd.topo`, 12 ASes,
+the default for the integration tests) keeps most cores busy even without traffic, so the numbers mostly reflect CPU shortage.
+For benchmarks start the environment with the small topology (4 ASes, two paths; no path diversity for policy and failover tests):
+
+```bash
+sudo SCION_TOPOLOGY=$PWD/topology/scion-bench-small.topo LOG_LEVEL=error SCION_DIR=/path/to/scion ./testenvironment.bash up
+```
+
+Rule: CPU idle at least 50 %, better at least 90 %, and run nothing else on the machine meanwhile. `run_benchmarks.sh` measures the
+idle share before the run and prints `[WARN] CPU only N% idle - results not comparable` below 50 % (it still runs).
+
 ### Run
 
 ```bash
@@ -157,7 +170,10 @@ profile of our client (start the environment with `WG_PPROF_ADDR=127.0.0.1:6060`
   WireGuard client, so `wg-plain` and `scitra` are skipped and only `plain` and `client` are measured.
 - `run_reference_benchmarks.sh --out DIR` (about 30 minutes): starts the environment, runs `--mode full` into `DIR/full`,
   restarts it with `--scitra-client`, runs `--mode quick` into `DIR/reference-client` and stops the environment. Use it on a new
-  machine and after a new SCION or Scitra-TUN version. `SCION_DIR` and `LOG_LEVEL` (default `error`) are passed on.
+  machine and after a new SCION or Scitra-TUN version. `SCION_DIR`, `SCION_TOPOLOGY`, `WG_BUILD_TAGS` and `LOG_LEVEL`
+  (default `error`) are passed on. It ends with `DIR/overview.tsv`: all five targets side by side, plus `wg_cost` (what the
+  WireGuard tunnel costs against plain IP) and `vs_scitra_client` (our translator against Scitra-TUN in the client, the fair
+  comparison).
 
 The mode is recorded as `mode=` in `meta.txt`.
 
@@ -165,7 +181,8 @@ The mode is recorded as `mode=` in `meta.txt`.
 
 | File | Content |
 |---|---|
-| `meta.txt` | commit, branch, uncommitted changes, Go, SCION and Scitra-TUN versions, log level, client mode, CPU, cores, governor, virtualisation, kernel |
+| `meta.txt` | commit, branch, uncommitted changes, Go, SCION and Scitra-TUN versions, log level, client mode, CPU, cores, governor, virtualisation, kernel, topology, load average (`loadavg`), CPU idle in % (`cpu_idle`), the five busiest programs (`top_cpu`) |
+| `load-after.txt` | load average and CPU idle after the run |
 | `benchmarks.txt` | the console output, unchanged |
 | `latency.tsv`, `bulk.tsv`, `load.tsv`, `iperf.tsv` | one line per single measurement |
 | `iperf-<target>-<mode>-<run>.json` | iperf3 output, unchanged |
@@ -209,7 +226,7 @@ environment), plus the upstream WireGuard benchmarks in `device/` and the flow m
 ```
 
 `compare_benchmarks.sh` prints old and new median, the change in percent and both ranges per metric. `within noise` means the
-min–max ranges overlap; otherwise `better` or `worse`. It warns if log level, client mode, mode, SCION version or CPU differ (only targets present in both runs are compared), and runs
+min–max ranges overlap; otherwise `better` or `worse`. It warns if log level, client mode, mode, SCION version, CPU or topology differ (only targets present in both runs are compared), and runs
 `benchstat` on the Go results if it is installed (`go install golang.org/x/perf/cmd/benchstat@latest`).
 
 ### Reading the numbers

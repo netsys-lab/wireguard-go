@@ -1,0 +1,33 @@
+# Puts the medians of a full run (first file) and a reference run with Scitra-TUN in the client
+# (second file, its "client" rows become "scitra-client") side by side. Input: summary.tsv files of
+# run_benchmarks.sh. Derived columns: wg_cost = cost of WireGuard against plain IP (throughput:
+# change in percent, negative = lost; latency: added ms), vs_scitra_client = our translator against Scitra-TUN in the
+# client (throughput: share reached; latency: added ms).
+BEGIN { FS = "\t" }
+FNR == 1 { next }
+FILENAME ~ /reference-client/ { if ($2 == "client") v[$1, "scitra-client"] = $3; next }
+{
+    v[$1, $2] = $3
+    if (!($1 in seen)) { seen[$1] = 1; order[++n] = $1 }
+}
+function num(x) { return x != "" && x != "NA" }
+function show(x) { return x == "" ? "NA" : x }
+END {
+    print "metric\tplain\twg-plain\tscitra\tclient\tscitra-client\twg_cost\tvs_scitra_client"
+    for (i = 1; i <= n; i++) {
+        m = order[i]
+        lat = (m ~ /_ms$/)
+        p = v[m, "plain"]; w = v[m, "wg-plain"]; c = v[m, "client"]; r = v[m, "scitra-client"]
+        wc = "NA"; vs = "NA"
+        if (num(p) && num(w)) {
+            if (lat) wc = sprintf("+%.2f ms", w - p)
+            else if (p > 0) wc = sprintf("%+.1f%%", (w / p - 1) * 100)
+        }
+        if (num(c) && num(r)) {
+            if (lat) vs = sprintf("%+.2f ms", c - r)
+            else if (r > 0) vs = sprintf("%.1f%%", c / r * 100)
+        }
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", m, show(p), show(w), show(v[m, "scitra"]),
+            show(c), show(r), wc, vs
+    }
+}
