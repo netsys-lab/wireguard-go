@@ -179,6 +179,7 @@ func TestLifecycle_NoKeysOrPayloadsInLogFormat(t *testing.T) {
 		"[SCION-EGRESS] event=socket-write-failed peer=%s firstPacketId=%d tracedPackets=%d err=%v",
 		"[SCION-EGRESS] event=socket-write-success peer=%s endpoint=%s buffers=%d totalBytes=%d",
 		"[SCION-EGRESS] event=socket-write-failed peer=%s endpoint=%s buffers=%d totalBytes=%d err=%v",
+		"[SCION-EGRESS] packetId=%d flow=%d event=outer-built bytes=%d duration=%v",
 	}
 
 	for _, f := range formatStrings {
