@@ -196,7 +196,33 @@ func (t *Translator) WGSrcIPv4() (net.IP, error) {
 type MappedDestination struct {
 	SrcIA addr.IA
 	DstIA addr.IA
-	Host  netip.Addr
+	// Host is the unmapped end host (embedded IPv4 or interface host).
+	Host netip.Addr
+	// WireHost is the host written as SCION destination host into outgoing
+	// packets (see scionWireDstHost). Replies carry it as source host, so flow
+	// registration for reverse lookup must use WireHost, not Host.
+	WireHost netip.Addr
+}
+
+// scionWireDstHost returns the host written into the SCION header for a
+// SCION-mapped destination dstIP: the embedded IPv4 host if there is one,
+// otherwise the full SCION-mapped IPv6 address. Egress translation and flow
+// registration both use it so that they cannot diverge.
+func scionWireDstHost(dstIP net.IP, host net.IP, hostIsIPv4 bool) (net.IP, error) {
+	if hostIsIPv4 {
+		if h := host.To4(); h != nil {
+			return h, nil
+		}
+		return nil, fmt.Errorf("decoded IPv4 host is invalid: %s", host)
+	}
+	// SCION-mapped IPv6 with an interface-style host (no embedded IPv4).
+	// The reference fixtures carry the full SCION-mapped IPv6 as the T16Ip
+	// host, not the bare low-64 interface identifier, so keep the original
+	// destination address instead of the unmapped host.
+	if h := dstIP.To16(); h != nil {
+		return h, nil
+	}
+	return nil, fmt.Errorf("decoded IPv6/interface host is invalid: %s", host)
 }
 
 func (t *Translator) MappedDestinationFor(dstIP net.IP) (MappedDestination, error) {
@@ -240,10 +266,21 @@ func (t *Translator) MappedDestinationFor(dstIP net.IP) (MappedDestination, erro
 		hostIsIPv4,
 	)
 
+	wire, wireErr := scionWireDstHost(dstIP, host, hostIsIPv4)
+	if wireErr != nil {
+		t.log.Infof(scionlog.ComponentPath, "[IA-MAP] wire host invalid dstIP=%s err=%v", ipString(dstIP), wireErr)
+		return MappedDestination{}, wireErr
+	}
+	wireHost, wireConvErr := ipToNetip(wire)
+	if wireConvErr != nil {
+		return MappedDestination{}, fmt.Errorf("convert wire host IP: %w", wireConvErr)
+	}
+
 	return MappedDestination{
-		SrcIA: srcIA,
-		DstIA: dstIA,
-		Host:  hostIP,
+		SrcIA:    srcIA,
+		DstIA:    dstIA,
+		Host:     hostIP,
+		WireHost: wireHost,
 	}, nil
 }
 
@@ -708,22 +745,11 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 
 	nextHop = selectedPath.UnderlayNextHop()
 
-	// TODO: NEEDS CHECKING
-	var dstHost net.IP
-	if hostIsIPv4 {
-		dstHost = host.To4()
-		if dstHost == nil {
-			return nil, nil, fmt.Errorf("decoded IPv4 host is invalid: %s", host)
-		}
-	} else {
-		// SCION-mapped IPv6 with an interface-style host (no embedded IPv4).
-		// The reference fixtures carry the full SCION-mapped IPv6 as the T16Ip
-		// host, not the bare low-64 interface identifier, so keep the original
-		// destination address instead of the unmapped host.
-		dstHost = ip6.DstIP.To16()
-		if dstHost == nil {
-			return nil, nil, fmt.Errorf("decoded IPv6/interface host is invalid: %s", host)
-		}
+	// TODO: NEEDS CHECKING (which host form the SCION peer expects for
+	// interface-style hosts; see scionWireDstHost).
+	dstHost, err := scionWireDstHost(ip6.DstIP, host, hostIsIPv4)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	localISD := uint16(srcIA.ISD())

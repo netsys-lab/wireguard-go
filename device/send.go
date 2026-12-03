@@ -492,8 +492,8 @@ func (device *Device) RoutineReadFromTUN() {
 									snap.TxPackets, snap.TxBytes,
 								)
 							}
-							if snap.TrafficClass == flow.ClassMappedSCION {
-								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] register flow=%d class=mapped scion=%s -> %s", snap.ID, scionSrcIA, scionDstIA)
+							if created && snap.TrafficClass == flow.ClassMappedSCION {
+								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] observe flow=%d packetId=%d class=mapped created=true scion=%s -> %s", snap.ID, packetID, scionSrcIA, scionDstIA)
 							}
 							if mapErr == nil {
 								device.rememberSCIONEgress(snap.ID, scionSrcIA, scionDstIA)
@@ -508,7 +508,9 @@ func (device *Device) RoutineReadFromTUN() {
 									srcHostIP = net.IP(pkt[IPv6offsetSrc : IPv6offsetSrc+net.IPv6len])
 								}
 								srcHost := ipToNetipAddr(srcHostIP)
-								dstHost := mapped.Host
+								// Register the host that is actually sent (and that replies
+								// carry as source host), not the unmapped host.
+								dstHost := mapped.WireHost
 								if srcHost.IsValid() && dstHost.IsValid() {
 									device.rememberSCIONFlow(snap.ID, md.Protocol, scionSrcIA, scionDstIA, srcHost, dstHost, md.Source.Port, md.Destination.Port)
 								}
@@ -571,7 +573,7 @@ func (device *Device) RoutineReadFromTUN() {
 
 					elem.packet = newpkt
 					sizes[i] = len(newpkt)
-					device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=outer-built bytes=%d duration=%v", packetID, len(newpkt), translateDur)
+					device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d flow=%d event=outer-built bytes=%d duration=%v", packetID, mappedFlowID, len(newpkt), translateDur)
 					if mappedFlowID != 0 && mappedProto == flow.ProtocolICMPv6 {
 						if scmpInfo, err := header_parsing.ExtractSCMPInfo(newpkt); err == nil && !scmpInfo.IsError {
 							device.rememberSCMPInfo(mappedFlowID, scmpInfo.Family, scmpInfo.SrcIA, scmpInfo.SrcHost, scmpInfo.Identifier, scmpInfo.Sequence)

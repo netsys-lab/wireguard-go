@@ -608,14 +608,20 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										}
 									}
 								case SCIONLookupMiss:
-									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=no-flow protocol=SCMP type=%v id=%d seq=%d", scmpInfo.Type, scmpInfo.Identifier, scmpInfo.Sequence)
+									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=no-flow protocol=SCMP type=%v id=%d seq=%d scmp=%s,%s -> %s,%s quoted=proto=%d %s,%s:%d -> %s,%s:%d",
+										scmpInfo.Type, scmpInfo.Identifier, scmpInfo.Sequence,
+										scmpInfo.SrcIA, scmpInfo.SrcHost, scmpInfo.DstIA, scmpInfo.DstHost,
+										qt.Protocol, qt.SrcIA, qt.SrcHost, qt.SrcPort, qt.DstIA, qt.DstHost, qt.DstPort)
 									continue
 								case SCIONLookupAmbiguous:
-									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=ambiguous-flow protocol=SCMP id=%d seq=%d matches=2", scmpInfo.Identifier, scmpInfo.Sequence)
+									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=ambiguous-flow protocol=SCMP id=%d seq=%d matches=2 quoted=proto=%d %s,%s:%d -> %s,%s:%d",
+										scmpInfo.Identifier, scmpInfo.Sequence,
+										qt.Protocol, qt.SrcIA, qt.SrcHost, qt.SrcPort, qt.DstIA, qt.DstHost, qt.DstPort)
 									continue
 								}
 							} else {
-								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=no-quoted protocol=SCMP type=%v", scmpInfo.Type)
+								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=no-quoted protocol=SCMP type=%v scmp=%s,%s -> %s,%s",
+									scmpInfo.Type, scmpInfo.SrcIA, scmpInfo.SrcHost, scmpInfo.DstIA, scmpInfo.DstHost)
 								continue
 							}
 						} else {
@@ -691,16 +697,22 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCMP->ICMP6] flow=%d type=%v restored dst=%s id=%d", snap.ID, scmpInfo.Type, snap.LocalEndpoint.Addr.String(), snap.LocalEndpoint.Port)
 								}
 							case SCIONLookupMiss:
-								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=no-flow protocol=SCMP type=%v id=%d seq=%d", scmpInfo.Type, scmpInfo.Identifier, scmpInfo.Sequence)
+								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=no-flow protocol=SCMP family=%v type=%v id=%d seq=%d scmp=%s,%s -> %s,%s",
+									scmpInfo.Family, scmpInfo.Type, scmpInfo.Identifier, scmpInfo.Sequence,
+									scmpInfo.SrcIA, scmpInfo.SrcHost, scmpInfo.DstIA, scmpInfo.DstHost)
 								continue
 							case SCIONLookupAmbiguous:
-								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=ambiguous-flow protocol=SCMP id=%d seq=%d matches=2", scmpInfo.Identifier, scmpInfo.Sequence)
+								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=ambiguous-flow protocol=SCMP family=%v id=%d seq=%d matches=2 scmp=%s,%s -> %s,%s",
+									scmpInfo.Family, scmpInfo.Identifier, scmpInfo.Sequence,
+									scmpInfo.SrcIA, scmpInfo.SrcHost, scmpInfo.DstIA, scmpInfo.DstHost)
 								continue
 							}
 						}
 					} else if tup, err := header_parsing.ExtractSCIONTuple(elem.packet); err == nil {
 						if tup.Protocol != flow.ProtocolTCP && tup.Protocol != flow.ProtocolUDP {
 							// stateless for other protos
+							device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] no-lookup proto=%d scion=%s,%s:%d -> %s,%s:%d action=stateless-translate",
+								tup.Protocol, tup.SrcIA, tup.SrcHost, tup.SrcPort, tup.DstIA, tup.DstHost, tup.DstPort)
 							oldLen := len(elem.packet)
 							translated, err := scionTr.TranslateIngress(elem.packet, nil)
 							if err != nil {
@@ -732,6 +744,8 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 							snap, res := device.lookupSCIONFlow(tup.Protocol, tup.SrcIA, tup.DstIA, tup.SrcHost, tup.DstHost, tup.SrcPort, tup.DstPort)
 							switch res {
 							case SCIONLookupHit:
+								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] hit flow=%d class=%v proto=%d scion=%s,%s:%d -> %s,%s:%d",
+									snap.ID, snap.TrafficClass, tup.Protocol, tup.SrcIA, tup.SrcHost, tup.SrcPort, tup.DstIA, tup.DstHost, tup.DstPort)
 								if snap.TrafficClass == flow.ClassNativeSCION {
 									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] flow=%d class=native protocol=TCP/UDP action=pass-unchanged", snap.ID)
 									// pass original decrypted packet unchanged to TUN
@@ -788,7 +802,8 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 								}
 							case SCIONLookupMiss:
 								if header_parsing.IsTranslatedIngressPort(tup.DstPort) {
-									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] no-flow dstPort=%d action=translate", tup.DstPort)
+									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] no-flow proto=%d scion=%s,%s:%d -> %s,%s:%d action=translate",
+										tup.Protocol, tup.SrcIA, tup.SrcHost, tup.SrcPort, tup.DstIA, tup.DstHost, tup.DstPort)
 									oldLen := len(elem.packet)
 									translated, err := scionTr.TranslateIngress(elem.packet, nil)
 									if err != nil {
@@ -817,16 +832,19 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 										elem.packet = elem.buffer[MessageTransportOffsetContent : MessageTransportOffsetContent+len(translated)]
 									}
 								} else {
-									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=no-flow-no-allowed-port proto=%d dstPort=%d", tup.Protocol, tup.DstPort)
+									device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=no-flow-no-allowed-port proto=%d scion=%s,%s:%d -> %s,%s:%d",
+										tup.Protocol, tup.SrcIA, tup.SrcHost, tup.SrcPort, tup.DstIA, tup.DstHost, tup.DstPort)
 									continue
 								}
 							case SCIONLookupAmbiguous:
-								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=ambiguous-flow matches=2 proto=%d dstPort=%d", tup.Protocol, tup.DstPort)
+								device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] drop reason=ambiguous-flow matches=2 proto=%d scion=%s,%s:%d -> %s,%s:%d",
+									tup.Protocol, tup.SrcIA, tup.SrcHost, tup.SrcPort, tup.DstIA, tup.DstHost, tup.DstPort)
 								continue
 							}
 						}
 					} else {
 						// Neither SCMP nor TCP/UDP: fallback stateless for other SCION (e.g., SCMP error without quoted)
+						device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] no-tuple action=stateless-translate len=%d tupleErr=%v", len(elem.packet), err)
 						oldLen := len(elem.packet)
 						translated, err := scionTr.TranslateIngress(elem.packet, nil)
 						if err != nil {
