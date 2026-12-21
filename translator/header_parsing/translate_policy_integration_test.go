@@ -69,9 +69,10 @@ func TestTranslatorSelectPathWithPolicy(t *testing.T) {
 	}
 
 	translator := NewTranslator(&mockPool{paths: paths}, srcIA, nil, "", nil)
+	info := pathpolicy.PacketInfo{SrcIA: srcIA, DstIA: dstIA}
 
 	// No policy -> first valid path
-	selected := translator.selectPathWithPolicy(paths, srcIA, dstIA)
+	selected := translator.selectPathWithPolicy(paths, info)
 	if selected.Path.Metadata().Latency[0] != 100*time.Millisecond {
 		t.Fatalf("expected first path (100ms), got %v", selected.Path.Metadata().Latency[0])
 	}
@@ -101,7 +102,7 @@ func TestTranslatorSelectPathWithPolicy(t *testing.T) {
 	translator.SetPolicyEngine(engine)
 
 	// Now select path with policy -> should pick the 10ms path
-	selectedWithPolicy := translator.selectPathWithPolicy(paths, srcIA, dstIA)
+	selectedWithPolicy := translator.selectPathWithPolicy(paths, info)
 	if selectedWithPolicy.Path.Metadata().Latency[0] != 10*time.Millisecond {
 		t.Fatalf("expected low latency path (10ms), got %v", selectedWithPolicy.Path.Metadata().Latency[0])
 	}
@@ -120,9 +121,10 @@ func TestTranslatorGetPathFromCacheWithOverride(t *testing.T) {
 
 	paths := []pathpool.CachedPath{p1, p2, p3}
 	translator := NewTranslator(&mockPool{paths: paths}, srcIA, nil, "", nil)
+	info := pathpolicy.PacketInfo{SrcIA: srcIA, DstIA: dstIA}
 
 	// 1. Without override or policy -> first path (fp-1)
-	sp, err := translator.getPathFromCacheWithOverride(srcIA, dstIA, "")
+	sp, err := translator.getPathFromCacheWithOverride(info, "")
 	if err != nil {
 		t.Fatalf("getPathFromCacheWithOverride failed: %v", err)
 	}
@@ -140,19 +142,19 @@ func TestTranslatorGetPathFromCacheWithOverride(t *testing.T) {
 	translator.SetPolicyEngine(engine)
 
 	// Policy in effect -> picks fp-2 (10ms)
-	sp, err = translator.getPathFromCacheWithOverride(srcIA, dstIA, "")
+	sp, err = translator.getPathFromCacheWithOverride(info, "")
 	if err != nil || sp.Metadata().Latency[0] != 10*time.Millisecond {
 		t.Fatalf("expected policy path fp-2 (10ms), got %v (err: %v)", sp.Metadata().Latency[0], err)
 	}
 
 	// 3. Manual override for fp-3 (50ms) -> MUST override policy and pick fp-3
-	sp, err = translator.getPathFromCacheWithOverride(srcIA, dstIA, "fp-3")
+	sp, err = translator.getPathFromCacheWithOverride(info, "fp-3")
 	if err != nil || sp.Metadata().Latency[0] != 50*time.Millisecond {
 		t.Fatalf("expected manual override path fp-3 (50ms), got %v (err: %v)", sp.Metadata().Latency[0], err)
 	}
 
 	// 4. Stale/nonexistent override -> falls back to policy (fp-2, 10ms)
-	sp, err = translator.getPathFromCacheWithOverride(srcIA, dstIA, "nonexistent-fp")
+	sp, err = translator.getPathFromCacheWithOverride(info, "nonexistent-fp")
 	if err != nil || sp.Metadata().Latency[0] != 10*time.Millisecond {
 		t.Fatalf("expected fallback to policy fp-2 (10ms), got %v (err: %v)", sp.Metadata().Latency[0], err)
 	}
