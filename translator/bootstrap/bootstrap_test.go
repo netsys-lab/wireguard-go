@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,12 +20,12 @@ func TestBootstrapFetchRejectsOversizedTopology(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), Options{AllowHTTP: true})
-	if err == nil {
-		t.Fatal("expected an error for an oversized topology, got nil")
-	}
-	if !strings.Contains(err.Error(), "response exceeds") {
-		t.Fatalf("unexpected error: %v", err)
+	opts := Options{AllowHTTP: true}
+	input := fetchInput(srv.URL, opts, "topology of 2 MiB")
+	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), opts)
+	be := expectCode(t, input, err, CodeInvalidResponse, srv.URL)
+	if !strings.Contains(be.Detail, "response exceeds") {
+		mismatch(t, input, `detail containing "response exceeds"`, describe(err))
 	}
 }
 
@@ -46,16 +47,24 @@ func TestBootstrapFetchSmallResponses(t *testing.T) {
 
 	dir := t.TempDir()
 	opts := Options{AllowHTTP: true}
-	if err := FetchWithOptions(context.Background(), srv.URL, dir, opts); err != nil {
-		t.Fatalf("BootstrapFetch: %v", err)
-	}
-	got, err := os.ReadFile(filepath.Join(dir, "topology.json"))
+	input := fetchInput(srv.URL, opts, "small topology, empty TRC list")
+	expectOK(t, input, FetchWithOptions(context.Background(), srv.URL, dir, opts))
+	expectFile(t, input, filepath.Join(dir, "topology.json"), topo)
+}
+
+// expectFile fails unless the file at path holds want.
+func expectFile(t *testing.T, input, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read topology.json: %v", err)
+		mismatch(t, input, fmt.Sprintf("%s = %q", filepath.Base(path), want),
+			fmt.Sprintf("read: %v", err))
 	}
-	if string(got) != topo {
-		t.Fatalf("topology.json = %q, want %q", got, topo)
+	if string(got) != want {
+		mismatch(t, input, fmt.Sprintf("%s = %q", filepath.Base(path), want),
+			fmt.Sprintf("%s = %q", filepath.Base(path), got))
 	}
+	t.Logf("\ninput: %s\ngot:   %s = %q", input, filepath.Base(path), got)
 }
 
 // TestNormalizeBaseURL checks the accepted and rejected forms of a bootstrap
@@ -72,25 +81,34 @@ func TestNormalizeBaseURL(t *testing.T) {
 		{name: "host only", in: "host.example", want: "https://host.example"},
 		{name: "trimmed with slash", in: " https://h:1/ ", want: "https://h:1"},
 		{name: "http kept", in: "http://h:1", want: "http://h:1"},
+		{name: "host lower-cased", in: "HTTPS://Boot.Example.ORG:8042/",
+			want: "https://boot.example.org:8042"},
 		{name: "unsupported scheme", in: "ftp://h", wantErr: "unsupported bootstrap scheme"},
 		{name: "empty", in: "", wantErr: "empty"},
 		{name: "missing host", in: "https://", wantErr: "missing host"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			input := fmt.Sprintf("address=%q", tt.in)
 			u, err := normalizeBaseURL(tt.in)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("normalizeBaseURL(%q) error = %v, want containing %q", tt.in, err, tt.wantErr)
+					got := describe(err)
+					if err == nil {
+						got = fmt.Sprintf("%q, no error", u.String())
+					}
+					mismatch(t, input, fmt.Sprintf("error containing %q", tt.wantErr), got)
 				}
+				t.Logf("\ninput: %s\ngot:   %s", input, describe(err))
 				return
 			}
 			if err != nil {
-				t.Fatalf("normalizeBaseURL(%q) unexpected error: %v", tt.in, err)
+				mismatch(t, input, fmt.Sprintf("%q", tt.want), describe(err))
 			}
 			if got := u.String(); got != tt.want {
-				t.Fatalf("normalizeBaseURL(%q) = %q, want %q", tt.in, got, tt.want)
+				mismatch(t, input, fmt.Sprintf("%q", tt.want), fmt.Sprintf("%q", got))
 			}
+			t.Logf("\ninput: %s\ngot:   %q", input, u.String())
 		})
 	}
 }
@@ -120,33 +138,25 @@ func TestBootstrapFetchWritesFiles(t *testing.T) {
 
 	dir := t.TempDir()
 	opts := Options{AllowHTTP: true}
-	if err := FetchWithOptions(context.Background(), srv.URL, dir, opts); err != nil {
-		t.Fatalf("BootstrapFetch: %v", err)
-	}
-	for path, want := range map[string]string{
-		filepath.Join(dir, "topology.json"):           topo,
-		filepath.Join(dir, "certs", "ISD1-B1-S1.trc"): trc,
-	} {
-		got, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		if string(got) != want {
-			t.Fatalf("%s = %q, want %q", path, got, want)
-		}
-	}
+	input := fetchInput(srv.URL, opts, "topology, one TRC and its blob")
+	expectOK(t, input, FetchWithOptions(context.Background(), srv.URL, dir, opts))
+	expectFile(t, input, filepath.Join(dir, "topology.json"), topo)
+	expectFile(t, input, filepath.Join(dir, "certs", "ISD1-B1-S1.trc"), trc)
 }
 
-// TestBootstrapFetchHTTPError checks that a 500 response is reported as an http error.
+// TestBootstrapFetchHTTPError checks that a 500 response is reported as a server error.
 func TestBootstrapFetchHTTPError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
 
-	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), Options{AllowHTTP: true})
-	if err == nil || !strings.Contains(err.Error(), "http 500") {
-		t.Fatalf("error = %v, want containing %q", err, "http 500")
+	opts := Options{AllowHTTP: true}
+	input := fetchInput(srv.URL, opts, "answers 500")
+	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), opts)
+	be := expectCode(t, input, err, CodeServerError, srv.URL)
+	if be.HTTPStatus != 500 || !strings.Contains(be.Detail, "http 500") {
+		mismatch(t, input, `httpStatus=500 detail containing "http 500"`, describe(err))
 	}
 }
 
@@ -158,16 +168,42 @@ func TestBootstrapFetchWrongContentType(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), Options{AllowHTTP: true})
-	if err == nil || !strings.Contains(err.Error(), "unexpected content-type") {
-		t.Fatalf("error = %v, want containing %q", err, "unexpected content-type")
+	opts := Options{AllowHTTP: true}
+	input := fetchInput(srv.URL, opts, "answers text/html")
+	err := FetchWithOptions(context.Background(), srv.URL, t.TempDir(), opts)
+	be := expectCode(t, input, err, CodeInvalidResponse, srv.URL)
+	if !strings.Contains(be.Detail, "unexpected content-type") {
+		mismatch(t, input, `detail containing "unexpected content-type"`, describe(err))
 	}
 }
 
-// TestBootstrapFetchRejectsScheme checks that a non-http(s) base address fails.
-func TestBootstrapFetchRejectsScheme(t *testing.T) {
-	err := BootstrapFetch(context.Background(), "ftp://x", t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "unsupported bootstrap scheme") {
-		t.Fatalf("error = %v, want containing %q", err, "unsupported bootstrap scheme")
+// TestFetchRejectsInvalidAddress checks that unusable addresses fail with
+// CodeInvalidAddress, carry the trimmed input and are not retryable.
+func TestFetchRejectsInvalidAddress(t *testing.T) {
+	for _, in := range []string{"ftp://x", "https://", "://", "", " ftp://y "} {
+		input := fmt.Sprintf("address=%q", in)
+		err := BootstrapFetch(context.Background(), in, t.TempDir())
+		be := expectCode(t, input, err, CodeInvalidAddress, strings.TrimSpace(in))
+		if be.Retryable() {
+			mismatch(t, input, "retryable=false", describe(err))
+		}
 	}
+}
+
+// TestNormalizeAddress checks the exported form of the cleaned address.
+func TestNormalizeAddress(t *testing.T) {
+	const in, want = " http://User:secret@H:1/ ", "http://User:xxxxx@h:1"
+	input := fmt.Sprintf("address=%q", in)
+	got, err := NormalizeAddress(in)
+	if err != nil || got != want {
+		mismatch(t, input, fmt.Sprintf("%q", want), fmt.Sprintf("%q, err %s", got, describe(err)))
+	}
+	t.Logf("\ninput: %s\ngot:   %q", input, got)
+
+	input = `address="ftp://x"`
+	got, err = NormalizeAddress("ftp://x")
+	if err == nil {
+		mismatch(t, input, "an error", fmt.Sprintf("%q, no error", got))
+	}
+	t.Logf("\ninput: %s\ngot:   %s", input, describe(err))
 }
