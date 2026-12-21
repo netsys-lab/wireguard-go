@@ -38,6 +38,8 @@ const (
 	PolicyNone       PolicyMode = "none"
 	PolicyDefault    PolicyMode = "default"
 	PolicyConfigured PolicyMode = "configured"
+	PolicyFailover   PolicyMode = "failover"
+	PolicyBlocked    PolicyMode = "blocked"
 )
 
 // FlowPathDTO is the JSON form of one SCION path offered for a flow. Fingerprint

@@ -175,12 +175,20 @@ func (sa *scionAddr) matchesAddr(ia addr.IA, ip net.IP, port uint16) bool {
 // and returns the name of the first matching policy. If no matcher matches,
 // returns "default".
 func MatchPacket(matchers []Matcher, info PacketInfo) string {
-	for _, m := range matchers {
+	policyName, _ := MatchPacketWithIndex(matchers, info)
+	return policyName
+}
+
+// MatchPacketWithIndex evaluates matchers in order against packet info,
+// returning the policy name and 0-based index of the matching matcher.
+// If no matcher matches, returns ("default", -1).
+func MatchPacketWithIndex(matchers []Matcher, info PacketInfo) (string, int) {
+	for i, m := range matchers {
 		if matchesMatcher(m, info) {
-			return m.PolicyName
+			return m.PolicyName, i
 		}
 	}
-	return "default"
+	return "default", -1
 }
 
 // matchesMatcher returns true if all clauses of the matcher match the packet.

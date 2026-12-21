@@ -887,12 +887,13 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		policyEngine = tr.PolicyEngine()
 	}
 
+	var decision pathpolicy.Decision
 	if policyEngine != nil {
 		info := buildPacketInfo(snap, state)
-		selectedPaths = policyEngine.SelectPaths(info, paths)
+		selectedPaths, decision = policyEngine.SelectPathsWithDecision(info, paths)
 		device.scionLog.Debugf(scionlog.ComponentPath,
-			"Policy applied for flow %d: paths=%d->%d",
-			flowID, len(paths), len(selectedPaths))
+			"Policy applied for flow %d: paths=%d->%d reason=%s policy=%s",
+			flowID, len(paths), len(selectedPaths), decision.SelectionReason, decision.PolicyName)
 	}
 
 	device.flowOverrideMu.RLock()
@@ -924,7 +925,7 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 	selectedPaths, blockInfo := orderBlockedLast(pathPool, selectedPaths)
 
 	currentIdx := device.currentPathIndex(flowID, selectedPaths)
-	if hasOverride && blockInfo[ofp].blocked && !blockInfo[selectedPaths[0].Fingerprint].blocked {
+	if hasOverride && len(selectedPaths) > 0 && blockInfo[ofp].blocked && !blockInfo[selectedPaths[0].Fingerprint].blocked {
 		// The data path does not use a blocked override path; the override shows as stale.
 		currentIdx = 0
 	}
@@ -942,7 +943,22 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 	var policyName string
 	var policyFallback bool
 	if policyEngine != nil {
-		policyMode = PolicyDefault
+		policyName = decision.PolicyName
+		switch decision.SelectionReason {
+		case pathpolicy.ReasonPrimary:
+			if decision.PolicyName == "default" || decision.PolicyName == "" {
+				policyMode = PolicyDefault
+			} else {
+				policyMode = PolicyConfigured
+			}
+			policyFallback = false
+		case pathpolicy.ReasonFailover:
+			policyMode = PolicyFailover
+			policyFallback = true
+		case pathpolicy.ReasonBlockedFallback:
+			policyMode = PolicyBlocked
+			policyFallback = true
+		}
 	}
 
 	var effectiveFingerprint string

@@ -458,10 +458,13 @@ func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, sr
 }
 
 func (t *Translator) getPathFromCache(srcIA, dstIA addr.IA) (path.Path, error) {
-	return t.getPathFromCacheWithOverride(srcIA, dstIA, "")
+	info := pathpolicy.PacketInfo{SrcIA: srcIA, DstIA: dstIA}
+	return t.getPathFromCacheWithOverride(info, "")
 }
 
-func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, overrideFP string) (path.Path, error) {
+func (t *Translator) getPathFromCacheWithOverride(info pathpolicy.PacketInfo, overrideFP string) (path.Path, error) {
+	srcIA := info.SrcIA
+	dstIA := info.DstIA
 	t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] enter srcIA=%s dstIA=%s", srcIA, dstIA)
 
 	if srcIA == dstIA {
@@ -548,7 +551,7 @@ func (t *Translator) getPathFromCacheWithOverride(srcIA, dstIA addr.IA, override
 
 	if !overrideFound {
 		if t.policyEngine.Load() != nil {
-			selectedcachedpath = t.selectPathWithPolicy(CachedPaths, srcIA, dstIA)
+			selectedcachedpath = t.selectPathWithPolicy(CachedPaths, info)
 		} else {
 			selectedcachedpath = selectPath(CachedPaths)
 		}
@@ -595,24 +598,20 @@ func selectPath(paths []pathpool.CachedPath) pathpool.CachedPath {
 	return paths[0]
 }
 
-// selectPathWithPolicy uses the policy engine to filter and sort paths.
-// It constructs a minimal PacketInfo from available context. Full packet-level
-// matching (protocol, ports, DSCP) happens in selectPathsWithFullInfo which
-// is called from TranslateEgress where the parsed packet is available.
-func (t *Translator) selectPathWithPolicy(paths []pathpool.CachedPath, srcIA, dstIA addr.IA) pathpool.CachedPath {
+func (t *Translator) selectPathWithPolicy(paths []pathpool.CachedPath, info pathpolicy.PacketInfo) pathpool.CachedPath {
 	engine := t.policyEngine.Load()
 	if engine == nil {
 		return paths[0]
 	}
 
-	info := pathpolicy.PacketInfo{
-		SrcIA: srcIA,
-		DstIA: dstIA,
-	}
-
-	selected := engine.SelectPaths(info, paths)
+	selected, decision := engine.SelectPathsWithDecision(info, paths)
 	if len(selected) > 0 {
 		return selected[0]
+	}
+
+	if decision.SelectionReason == pathpolicy.ReasonBlockedFallback {
+		t.log.Debugf(scionlog.ComponentPathEngine, "[PATHPOLICY] policy=%q yielded 0 paths and no failover (fail-closed, dropping packet)", decision.PolicyName)
+		return pathpool.CachedPath{}
 	}
 
 	// Fallback: if policy yields nothing, use first available.
@@ -732,11 +731,49 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		overrideFP = t.overrideResolver(pktData, srcIA, dstIA)
 	}
 
+	var l4Proto string
+	var l4SrcPort, l4DstPort uint16
+	switch ip6.NextHeader {
+	case layers.IPProtocolUDP:
+		l4Proto = "udp"
+		if fast {
+			l4SrcPort = uint16(hdrs.udp.SrcPort)
+			l4DstPort = uint16(hdrs.udp.DstPort)
+		} else if udpLayer := packet.Layer(layers.LayerTypeUDP); udpLayer != nil {
+			if udp, ok := udpLayer.(*layers.UDP); ok {
+				l4SrcPort = uint16(udp.SrcPort)
+				l4DstPort = uint16(udp.DstPort)
+			}
+		}
+	case layers.IPProtocolTCP:
+		l4Proto = "tcp"
+		if fast {
+			l4SrcPort = uint16(hdrs.tcp.SrcPort)
+			l4DstPort = uint16(hdrs.tcp.DstPort)
+		} else if tcpLayer := packet.Layer(layers.LayerTypeTCP); tcpLayer != nil {
+			if tcp, ok := tcpLayer.(*layers.TCP); ok {
+				l4SrcPort = uint16(tcp.SrcPort)
+				l4DstPort = uint16(tcp.DstPort)
+			}
+		}
+	}
+
+	pktInfo := pathpolicy.PacketInfo{
+		SrcIA:    srcIA,
+		DstIA:    dstIA,
+		SrcIP:    srcHost,
+		DstIP:    host,
+		SrcPort:  l4SrcPort,
+		DstPort:  l4DstPort,
+		Protocol: l4Proto,
+		DSCP:     tc >> 2,
+	}
+
 	var selectedPath path.Path
 	if getPath != nil {
 		selectedPath, err = getPath(srcIA, dstIA)
 	} else {
-		selectedPath, err = t.getPathFromCacheWithOverride(srcIA, dstIA, overrideFP)
+		selectedPath, err = t.getPathFromCacheWithOverride(pktInfo, overrideFP)
 	}
 
 	if err != nil {
