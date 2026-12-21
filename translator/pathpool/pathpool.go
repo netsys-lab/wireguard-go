@@ -96,6 +96,9 @@ type pathsEntry struct {
 	paths       []CachedPath
 	lastRefresh time.Time
 	lastError   error
+	// broken marks paths of this entry by fingerprint. A refresh replaces the
+	// path list and clears the marks, like a new path list from the daemon.
+	broken map[string]brokenMark
 }
 
 // PathPool caches SCION paths between IA pairs.
@@ -106,10 +109,8 @@ type PathPool struct {
 	inflight map[key]*inflightRefresh
 	known    map[key]struct{}
 
-	// blocked holds path blocks by fingerprint; they outlive refreshes.
-	blocked map[string]blockEntry
-	// allBlockedWarned marks IA pairs whose "all paths blocked" warning was logged
-	// in the current blocking phase.
+	// allBlockedWarned marks IA pairs whose "all paths broken" warning was logged
+	// in the current phase.
 	allBlockedWarned map[key]struct{}
 
 	closed    chan struct{}
@@ -141,7 +142,6 @@ func NewPathPool(retriever PathRetriever, log *scionlog.Logger) *PathPool {
 		cache:               make(map[key]*pathsEntry),
 		inflight:            make(map[key]*inflightRefresh),
 		known:               make(map[key]struct{}),
-		blocked:             make(map[string]blockEntry),
 		allBlockedWarned:    make(map[key]struct{}),
 		closed:              make(chan struct{}),
 		retriever:           retriever,
@@ -262,8 +262,8 @@ func (pp *PathPool) GetStatus(src, dst addr.IA) PathStatus {
 // If valid paths exist but are close to expiry, the valid paths are returned
 // immediately and a background refresh is scheduled.
 //
-// Paths with an active block (see Block) are left out. If every valid path is blocked,
-// all valid paths are returned and a warning is logged once per blocking phase.
+// Paths marked broken (see MarkBroken) are left out. If every valid path is marked,
+// all valid paths are returned and a warning is logged once per phase.
 func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, error) {
 	_ = ctx
 
@@ -291,13 +291,13 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 			refreshSoon = shouldRefreshSoon(valid, pp.refreshBeforeExpiry)
 
 			// Copy while the lock is held; refreshWorker may rewrite the entry afterwards.
-			if len(pp.blocked) == 0 {
+			if len(entry.broken) == 0 {
 				result = make([]CachedPath, len(valid))
 				copy(result, valid)
 			} else {
-				// Blocked paths are left out; if all are blocked, all are returned.
+				// Broken paths are left out; if all are broken, all are returned.
 				var allBlocked bool
-				result, allBlocked = pp.filterBlockedLocked(valid, lookupStart)
+				result, allBlocked = filterBrokenLocked(entry, valid)
 				if allBlocked {
 					if _, warned := pp.allBlockedWarned[k]; !warned {
 						pp.allBlockedWarned[k] = struct{}{}
@@ -314,7 +314,7 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 
 	if warnAllBlocked {
 		pp.log.Warnf(scionlog.ComponentPath,
-			"[PATHPOOL] all paths blocked src=%s dst=%s action=use-blocked-paths", src, dst)
+			"[PATHPOOL] all paths broken src=%s dst=%s action=use-broken-paths", src, dst)
 	}
 
 	lookupDur := time.Since(lookupStart)
@@ -338,13 +338,11 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 	return nil, ErrPathPending
 }
 
-// Cleanup removes expired paths and expired blocks from all cache entries.
+// Cleanup removes expired paths from all cache entries.
 // Empty cache entries are deleted to keep the PathPool small.
 func (pp *PathPool) Cleanup() {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
-
-	pp.dropExpiredBlocksLocked(time.Now())
 
 	for k, entry := range pp.cache {
 		entry.paths = filterValid(entry.paths)
