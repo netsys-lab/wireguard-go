@@ -63,6 +63,7 @@ if (( SCMP_LINES > 0 )); then
     SCMP_SEEN=yes
 fi
 echo "scmp_extifdown_lines=$SCMP_LINES" >> "$FO_DIR/result.txt"
+fo_log_lines 'SCION-FAILOVER|PATHPOOL' "${FO_STOP_TS%.*}" > "$FO_DIR/client-log.txt"
 fo_append_check scmp_extifdown_seen "$SCMP_SEEN" "$SCMP_SEEN" || rc=1
 fo_write_result failover-link-result.txt
 if (( rc != 0 )); then

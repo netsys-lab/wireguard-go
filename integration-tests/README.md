@@ -61,4 +61,6 @@ Standard network tools (`ping`, `curl`, `nc`, `iperf3`) run inside the `Client` 
   traffic goes to another border router, a reply arrives for a ping sent after the stop **and** the client log contains
   `ExternalInterfaceDown` lines after the stop (`scmp_extifdown_seen=yes`). The switch time is printed and written to
   `failover-link-result.txt` in the log directory; it does not decide the result unless `FAILOVER_MAX_SWITCH_S` is set.
+  The client logs one line for every report that marks paths for the first time, so the check does not depend on
+  earlier reports. The failover lines of the client log after the stop are kept in `failover-link/client-log.txt`.
 * **Expected:** green. The client blocks the paths through the reported interface and switches.
