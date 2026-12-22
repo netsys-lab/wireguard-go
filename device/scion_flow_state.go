@@ -313,6 +313,11 @@ type SCMPInfoKey struct {
 
 // rememberSCMPInfo registers an outgoing SCMP echo/traceroute request in
 // scmpInfoIndex so the reply can be matched back to the flow (lookupSCMPInfo).
+// The newest request owns the key: if other flows registered the same family,
+// local address, identifier and sequence number before, they are replaced.
+// Translated pings all carry the same SCMP identifier, so a new ping process
+// reuses the sequence numbers of earlier ones; keeping the old flows would make
+// every such reply ambiguous and drop it.
 func (device *Device) rememberSCMPInfo(flowID flow.ID, family header_parsing.SCMPInfoFamily, localIA addr.IA, localHost netip.Addr, identifier, sequence uint16) {
 	if !localHost.IsValid() {
 		return
@@ -324,19 +329,20 @@ func (device *Device) rememberSCMPInfo(flowID flow.ID, family header_parsing.SCM
 		device.scmpInfoIndex = make(map[SCMPInfoKey]map[flow.ID]struct{})
 	}
 	set, ok := device.scmpInfoIndex[key]
-	if !ok {
-		set = make(map[flow.ID]struct{})
-		device.scmpInfoIndex[key] = set
+	if ok {
+		if _, exists := set[flowID]; exists && len(set) == 1 {
+			return
+		}
 	}
-	if _, exists := set[flowID]; exists {
-		return
-	}
-	set[flowID] = struct{}{}
+	device.scmpInfoIndex[key] = map[flow.ID]struct{}{flowID: {}}
 	if device.scionLog != nil {
-		if len(set) == 1 {
+		if len(set) == 0 {
 			device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] register flow=%d class=%s proto=SCMP family=%d id=%d seq=%d local=%s,%s", flowID, trafficClassStringForFlow(flowID, device), family, identifier, sequence, localIA, localHost.String())
 		} else {
-			device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-FLOW] AMBIGUOUS SCMP key family=%d local=%s,%s id=%d seq=%d matches=%d", family, localIA, localHost.String(), identifier, sequence, len(set))
+			device.scionLog.Debugf(scionlog.ComponentFlow,
+				"[SCION-FLOW] replace SCMP key family=%d local=%s,%s id=%d seq=%d "+
+					"flow=%d previous=%d",
+				family, localIA, localHost.String(), identifier, sequence, flowID, len(set))
 		}
 	}
 }
@@ -361,6 +367,8 @@ func trafficClassStringForFlow(flowID flow.ID, device *Device) string {
 
 // lookupSCMPInfo resolves an inbound SCMP echo/traceroute reply to the flow of
 // the original request. Returns Miss, Ambiguous or Hit plus the flow snapshot.
+// Because rememberSCMPInfo keeps only the newest flow per key, Ambiguous only
+// occurs if the index was filled some other way.
 func (device *Device) lookupSCMPInfo(family header_parsing.SCMPInfoFamily, localIA addr.IA, localHost netip.Addr, identifier, sequence uint16) (flow.Snapshot, SCIONLookupResult) {
 	if !localHost.IsValid() {
 		return flow.Snapshot{}, SCIONLookupMiss
