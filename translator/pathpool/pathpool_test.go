@@ -89,6 +89,15 @@ func waitUntil(t *testing.T, timeout time.Duration, condition func() bool) {
 	t.Fatalf("condition not met within %v", timeout)
 }
 
+// inflightDone reports whether no refresh of the IA pair is registered as inflight.
+// The result of a refresh becomes visible before its inflight entry is removed, so
+// tests wait for both.
+func inflightDone(pp *PathPool, src, dst addr.IA) bool {
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+	return pp.inflight[key{src: src, dst: dst}] == nil
+}
+
 // --- Unit Tests (Mocked) ---
 
 func TestPathPoolAddAndGet(t *testing.T) {
@@ -525,14 +534,8 @@ func TestRefreshAsync_InflightDeletedOnSuccess(t *testing.T) {
 		return pair.AvailablePaths > 0
 	})
 
-	// Inflight entry should be cleaned up.
-	pp.mu.Lock()
-	inflight := pp.inflight[key{src: src, dst: dst}]
-	pp.mu.Unlock()
-
-	if inflight != nil {
-		t.Error("inflight entry should be deleted after successful refresh")
-	}
+	// The inflight entry is removed shortly after the result is stored.
+	waitUntil(t, time.Second, func() bool { return inflightDone(pp, src, dst) })
 }
 
 func TestRefreshAsync_InflightDeletedOnError(t *testing.T) {
@@ -554,14 +557,8 @@ func TestRefreshAsync_InflightDeletedOnError(t *testing.T) {
 		return pair.LastError != ""
 	})
 
-	// Inflight entry should be cleaned up.
-	pp.mu.Lock()
-	inflight := pp.inflight[key{src: src, dst: dst}]
-	pp.mu.Unlock()
-
-	if inflight != nil {
-		t.Error("inflight entry should be deleted after error")
-	}
+	// The inflight entry is removed shortly after the result is stored.
+	waitUntil(t, time.Second, func() bool { return inflightDone(pp, src, dst) })
 }
 
 func TestRefreshAsync_InflightDeletedOnNoPaths(t *testing.T) {
@@ -583,14 +580,8 @@ func TestRefreshAsync_InflightDeletedOnNoPaths(t *testing.T) {
 		return pair.LastError == ErrNoPaths.Error()
 	})
 
-	// Inflight entry should be cleaned up.
-	pp.mu.Lock()
-	inflight := pp.inflight[key{src: src, dst: dst}]
-	pp.mu.Unlock()
-
-	if inflight != nil {
-		t.Error("inflight entry should be deleted after no-paths result")
-	}
+	// The inflight entry is removed shortly after the result is stored.
+	waitUntil(t, time.Second, func() bool { return inflightDone(pp, src, dst) })
 }
 
 func TestRefreshAsync_InflightDeletedOnTimeout(t *testing.T) {
@@ -613,14 +604,8 @@ func TestRefreshAsync_InflightDeletedOnTimeout(t *testing.T) {
 		return pair.LastError != ""
 	})
 
-	// Inflight entry should be cleaned up after timeout.
-	pp.mu.Lock()
-	inflight := pp.inflight[key{src: src, dst: dst}]
-	pp.mu.Unlock()
-
-	if inflight != nil {
-		t.Error("inflight entry should be deleted after timeout")
-	}
+	// The inflight entry is removed shortly after the result is stored.
+	waitUntil(t, time.Second, func() bool { return inflightDone(pp, src, dst) })
 }
 
 func TestRefreshAsync_RefreshIDMonotonicallyIncreases(t *testing.T) {
