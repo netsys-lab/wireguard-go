@@ -1,8 +1,11 @@
 package device
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -253,6 +256,61 @@ func TestDropSCMPPathFault(t *testing.T) {
 	for _, c := range cases {
 		if got := dropSCMPPathFault(c.fault, c.class); got != c.want {
 			t.Errorf("dropSCMPPathFault(%v, %v) = %v, want %v", c.fault, c.class, got, c.want)
+		}
+	}
+}
+
+// failoverLines returns the "[SCION-FAILOVER]" lines a capturing logger collected.
+func failoverLines(all []string) []string {
+	var out []string
+	for _, l := range all {
+		if strings.Contains(l, "[SCION-FAILOVER]") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// TestHandleSCMPPathFaultLogsEachNewMark checks that every report that marks paths
+// as broken for the first time is logged with its kind and interface, also when
+// two links fail within a short time, and that repeated reports for paths that are
+// already marked are not logged again.
+func TestHandleSCMPPathFaultLogsEachNewMark(t *testing.T) {
+	d, _, dst, _ := newFailoverTestDevice(t, FailoverConfig{})
+	var mu sync.Mutex
+	var lines []string
+	capture := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	d.scionLog = scionlog.NewLogger(capture, capture)
+
+	steps := []struct {
+		ifID     uint64
+		wantNew  bool
+		describe string
+	}{
+		{1, true, "first report for interface 1"},
+		{2, true, "first report for interface 2, right after interface 1"},
+		{1, false, "repeated report for interface 1"},
+	}
+	for _, s := range steps {
+		mu.Lock()
+		before := len(failoverLines(lines))
+		mu.Unlock()
+
+		d.handleSCMPPathFault(buildExtIfDownPacket(t, dst, s.ifID))
+
+		mu.Lock()
+		got := failoverLines(lines)[before:]
+		mu.Unlock()
+		want := fmt.Sprintf("ExternalInterfaceDown ia=%s ifid=%d", dst, s.ifID)
+		switch {
+		case s.wantNew && (len(got) != 1 || !strings.Contains(got[0], want)):
+			t.Errorf("input: %s\nwant: one line containing %q\ngot:  %q", s.describe, want, got)
+		case !s.wantNew && len(got) != 0:
+			t.Errorf("input: %s\nwant: no line\ngot:  %q", s.describe, got)
 		}
 	}
 }
