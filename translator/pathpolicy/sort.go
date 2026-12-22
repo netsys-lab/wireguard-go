@@ -8,6 +8,15 @@ import (
 	pathpool "golang.zx2c4.com/wireguard/translator/pathpool"
 )
 
+// orderingKeys are the ordering keys applyOrdering knows. validateSyntax
+// rejects any other key when a policy file is loaded.
+var orderingKeys = []string{
+	"random",
+	"hops_asc", "hops_desc",
+	"meta_latency_asc", "meta_latency_desc",
+	"meta_bandwidth_asc", "meta_bandwidth_desc",
+}
+
 // SortPaths sorts the given paths according to the specified orderings.
 // Orderings are applied left-to-right with a stable sort, so the effect of
 // earlier orderings may remain visible in case of ties.
@@ -25,7 +34,9 @@ func SortPaths(orderings []string, paths []pathpool.CachedPath) []pathpool.Cache
 	return paths
 }
 
-// applyOrdering applies a single ordering to the path slice.
+// applyOrdering applies a single ordering to the path slice. It knows the
+// keys in orderingKeys and leaves the paths unchanged for any other key; a
+// loaded policy has no other key.
 func applyOrdering(ordering string, paths []pathpool.CachedPath) {
 	switch ordering {
 	case "random":

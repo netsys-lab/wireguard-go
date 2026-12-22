@@ -19,6 +19,8 @@ type HopPredicate struct {
 	Egress  uint64
 	// ifMode is true when the predicate uses the single-IF form (ISD-ASN#IF).
 	ifMode bool
+	// pair is true when the predicate uses the pair form (ISD-ASN#Ig,Eg).
+	pair bool
 }
 
 // ParseHopPredicate parses a hop predicate string.
@@ -115,6 +117,7 @@ func (hp *HopPredicate) parseInterfaces(s string) error {
 	// Check for "Ig,Eg" format.
 	if strings.Contains(s, ",") {
 		parts := strings.SplitN(s, ",", 2)
+		hp.pair = true
 
 		if parts[0] != "" && parts[0] != "0" {
 			ig, err := strconv.ParseUint(parts[0], 10, 64)
@@ -188,6 +191,26 @@ func (hp *HopPredicate) MatchInterface(pi snet.PathInterface) bool {
 	}
 
 	return true
+}
+
+// matchInterfaceRole reports whether the predicate matches pi, given whether
+// pi is the interface where the path enters its AS (ingress) or leaves it.
+// ISD and AS must match unless they are 0. In the pair form ISD-ASN#Ig,Eg,
+// Ig is checked only at ingress and Eg only at egress interfaces, as in
+// scionproto; 0 matches any interface. In the single-IF form the interface
+// matches in either role. Without interfaces any interface of the AS matches.
+func (hp *HopPredicate) matchInterfaceRole(pi snet.PathInterface, ingress bool) bool {
+	if hp.ISD != 0 && uint16(pi.IA.ISD()) != hp.ISD {
+		return false
+	}
+	if hp.ASN != 0 && uint64(pi.IA.AS()) != hp.ASN {
+		return false
+	}
+	want := hp.Ingress
+	if hp.pair && !ingress {
+		want = hp.Egress
+	}
+	return want == 0 || uint64(pi.ID) == want
 }
 
 // MatchHop returns true if the hop predicate matches a hop defined by

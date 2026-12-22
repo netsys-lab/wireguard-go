@@ -76,6 +76,37 @@ func parseACLRule(rule string) (aclRule, error) {
 	return aclRule{allow: allow, predicate: hp}, nil
 }
 
+// validateACL checks an ACL the way scionproto does. Empty entries are
+// skipped. Every other entry must parse with parseACLRule, and the first rule
+// that matches every interface (a bare "+" or "-", or "+ 0") must be the last
+// one: without it a hop no rule matches would be denied silently, and rules
+// after it would never be used. An ACL with no entries apart from empty ones
+// is accepted; it filters nothing. The error names the index of the entry.
+func validateACL(rules []string) error {
+	nonEmpty, defaultAt := 0, -1
+	for i, rule := range rules {
+		if strings.TrimSpace(rule) == "" {
+			continue
+		}
+		if defaultAt >= 0 {
+			return fmt.Errorf("acl rule[%d] %q comes after the default rule and is never used",
+				i, rule)
+		}
+		r, err := parseACLRule(rule)
+		if err != nil {
+			return fmt.Errorf("invalid acl rule[%d] %q: %w", i, rule, err)
+		}
+		nonEmpty++
+		if r.predicate.IsWildcard() {
+			defaultAt = i
+		}
+	}
+	if nonEmpty > 0 && defaultAt < 0 {
+		return fmt.Errorf(`acl has no default rule at the end (add "+" or "-")`)
+	}
+	return nil
+}
+
 // parseACL parses the ACL rule list from policy strings. Empty entries are
 // skipped; entries that fail parseACLRule are logged and skipped.
 func parseACL(rules []string) []aclRule {
@@ -116,7 +147,11 @@ func filterACL(aclRules []string, paths []pathpool.CachedPath) []pathpool.Cached
 	return result
 }
 
-// pathPassesACL returns true if every interface on the path is allowed by the ACL.
+// pathPassesACL returns true if every interface on the path is allowed by the
+// ACL. The interface list starts with the egress interface of the first AS
+// and then has the ingress and egress interface of each further AS, so an
+// interface at an odd index is an ingress interface. A path without metadata
+// passes.
 func pathPassesACL(rules []aclRule, p pathpool.CachedPath) bool {
 	meta := p.Path.Metadata()
 	if meta == nil || len(meta.Interfaces) == 0 {
@@ -124,8 +159,8 @@ func pathPassesACL(rules []aclRule, p pathpool.CachedPath) bool {
 		return true
 	}
 
-	for _, iface := range meta.Interfaces {
-		allowed := evaluateACLForInterface(rules, iface)
+	for i, iface := range meta.Interfaces {
+		allowed := evaluateACLForInterface(rules, iface, i%2 == 1)
 		if !allowed {
 			return false
 		}
@@ -133,12 +168,14 @@ func pathPassesACL(rules []aclRule, p pathpool.CachedPath) bool {
 	return true
 }
 
-// evaluateACLForInterface checks a single interface against ACL rules.
-// Returns true if the interface is allowed, false if denied.
-// If no rule matches, the default is deny (implicit deny-all at the end).
-func evaluateACLForInterface(rules []aclRule, iface snet.PathInterface) bool {
+// evaluateACLForInterface checks a single interface against ACL rules; ingress
+// tells whether the path enters its AS through it. The first rule whose
+// predicate matches (matchInterfaceRole) decides: true if the interface is
+// allowed, false if denied. If no rule matches, it returns false; a loaded
+// policy cannot get there, because validateACL requires a final default rule.
+func evaluateACLForInterface(rules []aclRule, iface snet.PathInterface, ingress bool) bool {
 	for _, rule := range rules {
-		if rule.predicate.MatchInterface(iface) {
+		if rule.predicate.matchInterfaceRole(iface, ingress) {
 			return rule.allow
 		}
 	}
@@ -148,9 +185,21 @@ func evaluateACLForInterface(rules []aclRule, iface snet.PathInterface) bool {
 
 // --- Sequence Filtering ---
 
-// filterSequence applies a sequence filter to paths.
-// The sequence is a space-separated list of hop predicate tokens with optional
-// regex quantifiers (*, +, ?). The sequence must match the entire path interface list.
+// filterSequence keeps the paths whose interface list matches the sequence.
+// The sequence is a space-separated list of hop predicates, each optionally
+// followed by a quantifier: "?" (zero or one), "+" (one or more) or "*" (zero
+// or more); together they must cover the whole interface list. A path without
+// metadata passes. An invalid sequence is logged and keeps all paths; a
+// loaded policy always has a valid one.
+//
+// This differs from the sequence language of scionproto: each predicate
+// stands for one interface, not for one AS hop, so an AS in the middle of a
+// path appears twice (it has an ingress and an egress interface). For the path
+// 1-64512 -> 3-64531 -> 3-64533 -> 3-64534 the sequence
+// "1-64512 3-64531+ 3-64533+ 3-64534" matches and
+// "1-64512 3-64531 3-64533 3-64534" does not. The pair form ISD-AS#Ig,Eg
+// matches an interface with either number, whatever its role. There is no
+// alternation ("|") and no grouping with parentheses.
 func filterSequence(sequence string, paths []pathpool.CachedPath) []pathpool.CachedPath {
 	tokens, err := parseSequence(sequence)
 	if err != nil {
@@ -173,8 +222,9 @@ type seqToken struct {
 	quantifier rune // 0 = exact once, '*' = zero or more, '+' = one or more, '?' = zero or one
 }
 
-// parseSequence parses a sequence string into tokens.
-// Format: "HopPred1 HopPred2* HopPred3?"
+// parseSequence parses a sequence string such as "HopPred1 HopPred2* HopPred3?"
+// into one token per hop predicate with its optional trailing quantifier. See
+// filterSequence for how the tokens match interfaces.
 func parseSequence(seq string) ([]seqToken, error) {
 	parts := strings.Fields(seq)
 	tokens := make([]seqToken, 0, len(parts))

@@ -3,6 +3,7 @@ package pathpolicy
 import (
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -17,8 +18,12 @@ type PacketInfo struct {
 	DstIP    net.IP
 	SrcPort  uint16
 	DstPort  uint16
-	Protocol string // "tcp" or "udp"
+	Protocol string // "tcp", "udp", "scmp" (ICMPv6 sent as SCMP) or empty
 	DSCP     uint8  // 6-bit DSCP value (TrafficClass >> 2)
+	// AppMatches are the app_match IDs the app named for the flow: the
+	// matchers whose app condition the flow fulfils. Empty if the app was
+	// not asked or named none.
+	AppMatches []string
 }
 
 // scionAddr is a parsed SCION address with optional wildcard fields.
@@ -192,7 +197,13 @@ func MatchPacketWithIndex(matchers []Matcher, info PacketInfo) (string, int) {
 }
 
 // matchesMatcher returns true if all clauses of the matcher match the packet.
+// The app clause (AppMatch) matches if info.AppMatches contains its ID.
 func matchesMatcher(m Matcher, info PacketInfo) bool {
+	// App clause.
+	if m.AppMatch != "" && !slices.Contains(info.AppMatches, m.AppMatch) {
+		return false
+	}
+
 	// Destination clause.
 	if m.Destination != "" {
 		dst, err := parseSCIONAddr(m.Destination)
