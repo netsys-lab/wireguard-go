@@ -33,7 +33,7 @@ func BenchmarkPathPoolGet(b *testing.B) {
 			pp.Add(src, dst, paths)
 
 			if blocks == 1 {
-				pp.Block(fp, time.Now().Add(time.Hour), BlockSourceSCMP)
+				pp.MarkBroken(src, dst, fp, BlockSourceSCMP)
 			}
 
 			ctx := context.Background()

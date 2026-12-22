@@ -150,6 +150,29 @@ print(n)
 PY
 }
 
+# fo_log_lines <regex> <from-epoch>
+# Prints the lines of $LOGS_DIR/wg-client.log that match the extended regex and
+# carry a timestamp ("YYYY/MM/DD HH:MM:SS", local time) at or after <from-epoch>,
+# so that a failed run keeps the client's view of the failure.
+fo_log_lines() {
+    python3 - "$LOGS_DIR/wg-client.log" "$1" "$2" <<'PY'
+import re, sys, time
+
+path, pattern, t_from = sys.argv[1], re.compile(sys.argv[2]), float(sys.argv[3])
+stamp = re.compile(r"(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)")
+try:
+    lines = open(path, errors="replace")
+except OSError:
+    sys.exit(0)
+for line in lines:
+    m = stamp.search(line)
+    if not m or not pattern.search(line):
+        continue
+    if time.mktime(time.strptime(m.group(1), "%Y/%m/%d %H:%M:%S")) >= t_from:
+        sys.stdout.write(line)
+PY
+}
+
 # fo_append_check <key> <value> <ok>
 # Appends "key=value" to $FO_DIR/result.txt. If <ok> is not "yes" the verdict
 # line is changed to verdict=FAIL. Returns 0 if the verdict is PASS afterwards.

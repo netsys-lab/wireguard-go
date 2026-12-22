@@ -159,6 +159,9 @@ func (pp *PathPool) refreshWorker(src, dst addr.IA, reason string, refreshID uin
 	}
 
 	entry.paths = fresh
+	// New path objects start unmarked, like a fresh path list from the daemon.
+	entry.broken = nil
+	delete(pp.allBlockedWarned, k)
 
 	entry.lastRefresh = time.Now()
 	entry.lastError = nil

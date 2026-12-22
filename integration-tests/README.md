@@ -51,6 +51,7 @@ Standard network tools (`ping`, `curl`, `nc`, `iperf3`) run inside the `Client` 
 ### 5. Failover on Inter-AS Link Loss (`07_failover_link.sh`)
 * **The Issue:** When an inter-AS link of the active path goes down, the border router in front of it reports
   `ExternalInterfaceDown` (SCMP). The client must move its traffic to a path that avoids the failed interface.
+  The client marks the paths through the reported interface as broken until the next path refresh and switches.
 * **Design Decision:** The test captures traffic to the source AS border routers, finds the router the client actually uses
   and stops the border router in the neighbouring AS that terminates the first inter-AS interface of that router (matching
   the underlay addresses in both `topology.json` files). Router restoration is bound to a Bash `EXIT` trap, so the SCION
@@ -60,4 +61,6 @@ Standard network tools (`ping`, `curl`, `nc`, `iperf3`) run inside the `Client` 
   traffic goes to another border router, a reply arrives for a ping sent after the stop **and** the client log contains
   `ExternalInterfaceDown` lines after the stop (`scmp_extifdown_seen=yes`). The switch time is printed and written to
   `failover-link-result.txt` in the log directory; it does not decide the result unless `FAILOVER_MAX_SWITCH_S` is set.
+  The client logs one line for every report that marks paths for the first time, so the check does not depend on
+  earlier reports. The failover lines of the client log after the stop are kept in `failover-link/client-log.txt`.
 * **Expected:** green. The client blocks the paths through the reported interface and switches.

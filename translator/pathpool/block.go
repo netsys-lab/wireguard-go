@@ -3,87 +3,71 @@ package pathpool
 import (
 	"time"
 
+	"github.com/scionproto/scion/pkg/addr"
+
 	"golang.zx2c4.com/wireguard/scionlog"
 )
 
-// BlockSource names the detection mechanism that blocked a path.
+// BlockSource names the detection mechanism that marked a path broken.
 type BlockSource string
 
-// Sources of path blocks.
+// Sources of broken marks.
 const (
-	// BlockSourceSCMP marks a block caused by an SCMP failure report of a router.
+	// BlockSourceSCMP marks a path reported broken by an SCMP failure report of a router.
 	BlockSourceSCMP BlockSource = "scmp"
 )
 
-// blockEntry is a block on one path fingerprint.
-type blockEntry struct {
-	until time.Time
+// brokenMark records that a cached path was reported broken.
+type brokenMark struct {
+	since time.Time
 	src   BlockSource
 }
 
-// active reports whether the block is still in force at now.
-func (b blockEntry) active(now time.Time) bool {
-	return b.until.After(now)
-}
-
-// blockLocked records a block for fp. It returns true if no active block existed before.
-// The caller must hold pp.mu.
-func (pp *PathPool) blockLocked(fp string, until time.Time, src BlockSource, now time.Time) bool {
-	old, had := pp.blocked[fp]
-	isNew := !had || !old.active(now)
-
-	pp.blocked[fp] = blockEntry{until: until, src: src}
-
-	return isNew
-}
-
-// Block blocks the path with the given fingerprint until the given time.
-// Get leaves blocked paths out; blocks survive refreshes because they are keyed by
-// fingerprint. It returns false if no cached path has this fingerprint (nothing is
-// recorded then). A new block starts an asynchronous refresh of the affected IA pairs.
-func (pp *PathPool) Block(fp string, until time.Time, src BlockSource) bool {
-	now := time.Now()
-
-	var pairs []IAPair
-	var isNew bool
-
-	pp.mu.Lock()
-	for k, entry := range pp.cache {
-		if contains(entry.paths, fp) {
-			pairs = append(pairs, IAPair{Src: k.src, Dst: k.dst})
-		}
-	}
-	if len(pairs) > 0 {
-		isNew = pp.blockLocked(fp, until, src, now)
-	}
-	pp.mu.Unlock()
-
-	if len(pairs) == 0 {
+// markLocked marks fp as broken in entry unless it is already marked. It returns true
+// if a new mark was set. The caller must hold pp.mu and fp must be in entry.paths.
+func (entry *pathsEntry) markLocked(fp string, src BlockSource, now time.Time) bool {
+	if _, ok := entry.broken[fp]; ok {
 		return false
 	}
 
-	if isNew {
-		pp.log.Infof(scionlog.ComponentPath, "[PATHPOOL] path blocked source=%s pairs=%d untilMs=%d",
-			src, len(pairs), until.Sub(now).Milliseconds())
-
-		for _, p := range pairs {
-			pp.RefreshAsync(p.Src, p.Dst, "path-blocked")
-		}
+	if entry.broken == nil {
+		entry.broken = make(map[string]brokenMark)
 	}
+	entry.broken[fp] = brokenMark{since: now, src: src}
 
 	return true
 }
 
-// BlockMatching blocks every cached path, over all IA pairs, for which match returns
-// true. It returns the IA pairs that have at least one matching path. match runs under
-// the pool lock and must not call back into the pool. For each pair with a newly
-// blocked path an asynchronous refresh is started after the lock is released.
-func (pp *PathPool) BlockMatching(
-	match func(CachedPath) bool, until time.Time, src BlockSource,
-) []IAPair {
+// MarkBroken marks the path with the given fingerprint as broken for the IA pair.
+// Get leaves broken paths out. The mark stays until a refresh of the pair replaces the
+// path list; it has no timer. A path that is already marked keeps its first time and
+// source. It returns false if the pair has no cached path with this fingerprint. It
+// does not start a refresh.
+func (pp *PathPool) MarkBroken(src, dst addr.IA, fp string, reason BlockSource) bool {
 	now := time.Now()
 
-	var affected, fresh []IAPair
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+
+	entry, ok := pp.cache[key{src: src, dst: dst}]
+	if !ok || !contains(entry.paths, fp) {
+		return false
+	}
+
+	entry.markLocked(fp, reason, now)
+
+	return true
+}
+
+// MarkBrokenMatching marks every cached path, over all IA pairs, for which match
+// returns true as broken (see MarkBroken). It returns the IA pairs that have at least
+// one matching path (affected) and, among them, the pairs in which at least one path
+// was not marked before (fresh). match runs under the pool lock and must not call
+// back into the pool. It does not start a refresh.
+func (pp *PathPool) MarkBrokenMatching(
+	match func(CachedPath) bool, reason BlockSource,
+) (affected, fresh []IAPair) {
+	now := time.Now()
 
 	pp.mu.Lock()
 	for k, entry := range pp.cache {
@@ -94,7 +78,7 @@ func (pp *PathPool) BlockMatching(
 				continue
 			}
 			matched = true
-			if pp.blockLocked(p.Fingerprint, until, src, now) {
+			if entry.markLocked(p.Fingerprint, reason, now) {
 				added = true
 			}
 		}
@@ -111,47 +95,52 @@ func (pp *PathPool) BlockMatching(
 
 	for _, p := range fresh {
 		pp.log.Infof(scionlog.ComponentPath,
-			"[PATHPOOL] paths blocked source=%s src=%s dst=%s untilMs=%d",
-			src, p.Src, p.Dst, until.Sub(now).Milliseconds())
-		pp.RefreshAsync(p.Src, p.Dst, "path-blocked")
+			"[PATHPOOL] paths marked broken source=%s src=%s dst=%s", reason, p.Src, p.Dst)
 	}
 
-	return affected
+	return affected, fresh
 }
 
-// BlockedUntil reports the end and source of an active block on fp.
-// It returns false if the path is not blocked or the block has expired.
-func (pp *PathPool) BlockedUntil(fp string) (time.Time, BlockSource, bool) {
+// BrokenSince reports when and why the path with fingerprint fp of the IA pair was
+// marked broken. It returns false if the path is not marked.
+func (pp *PathPool) BrokenSince(src, dst addr.IA, fp string) (time.Time, BlockSource, bool) {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
 
-	b, ok := pp.blocked[fp]
-	if !ok || !b.active(time.Now()) {
+	entry, ok := pp.cache[key{src: src, dst: dst}]
+	if !ok {
 		return time.Time{}, "", false
 	}
 
-	return b.until, b.src, true
+	m, ok := entry.broken[fp]
+	if !ok {
+		return time.Time{}, "", false
+	}
+
+	return m.since, m.src, true
 }
 
-// dropExpiredBlocksLocked deletes blocks that have ended. The caller must hold pp.mu.
-func (pp *PathPool) dropExpiredBlocksLocked(now time.Time) {
-	for fp, b := range pp.blocked {
-		if !b.active(now) {
-			delete(pp.blocked, fp)
-		}
+// ClearBroken removes the broken mark of the path with fingerprint fp of the IA pair.
+// It does nothing if the path is not marked.
+func (pp *PathPool) ClearBroken(src, dst addr.IA, fp string) {
+	pp.mu.Lock()
+	defer pp.mu.Unlock()
+
+	if entry, ok := pp.cache[key{src: src, dst: dst}]; ok {
+		delete(entry.broken, fp)
 	}
 }
 
-// filterBlockedLocked returns the paths of valid that are not blocked at now.
-// If every path is blocked it returns all of them and allBlocked is true.
+// filterBrokenLocked returns the paths of valid that are not marked broken in entry.
+// If every path is marked it returns all of them and allBroken is true.
 // The result is a new slice. The caller must hold pp.mu.
-func (pp *PathPool) filterBlockedLocked(
-	valid []CachedPath, now time.Time,
-) (out []CachedPath, allBlocked bool) {
+func filterBrokenLocked(
+	entry *pathsEntry, valid []CachedPath,
+) (out []CachedPath, allBroken bool) {
 	out = make([]CachedPath, 0, len(valid))
 
 	for _, p := range valid {
-		if b, ok := pp.blocked[p.Fingerprint]; ok && b.active(now) {
+		if _, ok := entry.broken[p.Fingerprint]; ok {
 			continue
 		}
 		out = append(out, p)

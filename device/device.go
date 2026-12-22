@@ -845,8 +845,8 @@ func (device *Device) FlowSnapshots() []flow.Snapshot {
 
 // SCIONPathsForFlow returns all cached SCION paths and metadata for a flow.
 // The current path matches the runtime's existing selection strategy (paths[0]).
-// Blocked paths are listed last with BlockedUntil and BlockReason; a manual override
-// on a blocked path shows as stale while an unblocked path exists.
+// Paths marked broken are listed last with BrokenSince and BlockReason; a manual
+// override on a broken path shows as stale while an unmarked path exists.
 // Policy-based selection will be wired through currentPathIndex when Path Policy merges.
 func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 	pathPool := device.scionPathPool()
@@ -920,20 +920,21 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		}
 	}
 
-	// Blocked paths are listed after the unblocked ones, so that the first entry is
-	// the path the data path uses (PathPool.Get leaves blocked paths out).
+	// Broken paths are listed after the unmarked ones, so that the first entry is
+	// the path the data path uses (PathPool.Get leaves broken paths out).
 	selectedPaths, blockInfo := orderBlockedLast(pathPool, selectedPaths)
 
 	currentIdx := device.currentPathIndex(flowID, selectedPaths)
-	if hasOverride && len(selectedPaths) > 0 && blockInfo[ofp].blocked && !blockInfo[selectedPaths[0].Fingerprint].blocked {
-		// The data path does not use a blocked override path; the override shows as stale.
+	if hasOverride && len(selectedPaths) > 0 && blockInfo[ofp].blocked &&
+		!blockInfo[selectedPaths[0].Fingerprint].blocked {
+		// The data path does not use a broken override path; the override shows as stale.
 		currentIdx = 0
 	}
 	dtos := make([]FlowPathDTO, 0, len(selectedPaths))
 	for _, p := range selectedPaths {
 		dto := pathToDTO(p)
 		if b := blockInfo[p.Fingerprint]; b.blocked {
-			dto.BlockedUntil = b.until.Format(time.RFC3339)
+			dto.BrokenSince = b.since.UTC().Format(time.RFC3339)
 			dto.BlockReason = string(b.src)
 		}
 		dtos = append(dtos, dto)
@@ -993,16 +994,16 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 	}
 }
 
-// pathBlock is the block state of one path as reported by PathPool.BlockedUntil.
+// pathBlock is the broken state of one path as reported by PathPool.BrokenSince.
 type pathBlock struct {
 	blocked bool
-	until   time.Time
+	since   time.Time
 	src     pathcache.BlockSource
 }
 
-// orderBlockedLast returns a copy of paths with blocked paths moved behind the unblocked
-// ones (each group keeps its order), and the block state per fingerprint. paths is not
-// modified. The map holds entries only for blocked paths.
+// orderBlockedLast returns a copy of paths with paths marked broken moved behind the
+// unmarked ones (each group keeps its order), and the broken state per fingerprint.
+// paths is not modified. The map holds entries only for paths marked broken.
 func orderBlockedLast(pool *pathcache.PathPool, paths []pathcache.CachedPath) (
 	[]pathcache.CachedPath, map[string]pathBlock,
 ) {
@@ -1011,8 +1012,8 @@ func orderBlockedLast(pool *pathcache.PathPool, paths []pathcache.CachedPath) (
 	var blocked []pathcache.CachedPath
 
 	for _, p := range paths {
-		if until, src, ok := pool.BlockedUntil(p.Fingerprint); ok {
-			info[p.Fingerprint] = pathBlock{blocked: true, until: until, src: src}
+		if since, src, ok := pool.BrokenSince(p.Src, p.Dst, p.Fingerprint); ok {
+			info[p.Fingerprint] = pathBlock{blocked: true, since: since, src: src}
 			blocked = append(blocked, p)
 			continue
 		}
@@ -1075,7 +1076,7 @@ var (
 // unknown flow (ErrOverrideFlowNotFound), non-SCION egress
 // (ErrOverrideNotSCION), non-mapped traffic class (ErrOverrideNotMapped),
 // missing IA state (ErrOverrideNoSCIONState), unknown fingerprint
-// (ErrOverrideUnknownFingerprint).
+// (ErrOverrideUnknownFingerprint). A path marked broken is unmarked and used at once.
 func (device *Device) SetFlowPathOverride(flowID flow.ID, fingerprint string) error {
 	if fingerprint == "" {
 		return fmt.Errorf("empty fingerprint")
@@ -1114,6 +1115,7 @@ func (device *Device) SetFlowPathOverride(flowID flow.ID, fingerprint string) er
 		device.flowOverrides = make(map[flow.ID]string)
 	}
 	device.flowOverrides[flowID] = fingerprint
+	pool.ClearBroken(state.SrcIA, state.DstIA, fingerprint)
 	if device.scionLog != nil {
 		device.scionLog.Debugf(scionlog.ComponentPath,
 			"[OVERRIDE] set flowID=%d fingerprint=%s", flowID, fingerprint)

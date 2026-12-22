@@ -46,11 +46,11 @@ func hasFingerprint(paths []CachedPath, fp string) bool {
 	return false
 }
 
-func TestBlockFiltersGet(t *testing.T) {
+func TestMarkBrokenFiltersGet(t *testing.T) {
 	pp, src, dst, _, fps := newBlockTestPool(t, nil, 3)
 
-	if !pp.Block(fps[1], time.Now().Add(time.Hour), BlockSourceSCMP) {
-		t.Fatal("Block should report a known fingerprint")
+	if !pp.MarkBroken(src, dst, fps[1], BlockSourceSCMP) {
+		t.Fatal("MarkBroken should report a known fingerprint")
 	}
 
 	got, err := pp.Get(context.Background(), src, dst)
@@ -61,66 +61,84 @@ func TestBlockFiltersGet(t *testing.T) {
 		t.Fatalf("Get returned %d paths, want 2", len(got))
 	}
 	if hasFingerprint(got, fps[1]) {
-		t.Fatal("blocked path returned by Get")
+		t.Fatal("broken path returned by Get")
 	}
 
 	if len(pp.GetCached(src, dst)) != 3 {
-		t.Fatal("GetCached must still list blocked paths")
+		t.Fatal("GetCached must still list broken paths")
+	}
+
+	if pp.MarkBroken(src, dst, "unknown", BlockSourceSCMP) {
+		t.Fatal("MarkBroken must reject an unknown fingerprint")
 	}
 }
 
-func TestBlockSurvivesRefresh(t *testing.T) {
+func TestRefreshClearsBroken(t *testing.T) {
 	mock := &MockRetriever{}
 	pp, src, dst, paths, fps := newBlockTestPool(t, mock, 3)
 	mock.PathsToReturn = paths
 
-	pp.Block(fps[1], time.Now().Add(time.Hour), BlockSourceSCMP)
+	pp.MarkBroken(src, dst, fps[1], BlockSourceSCMP)
 
-	// Block may start its own refresh; run another one explicitly.
 	pp.refreshWorker(src, dst, "test", 1000)
 
 	got, err := pp.Get(context.Background(), src, dst)
 	if err != nil {
 		t.Fatalf("Get failed: %v", err)
 	}
-	if len(got) != 2 || hasFingerprint(got, fps[1]) {
-		t.Fatalf("blocked path not filtered after refresh: %d paths", len(got))
+	if len(got) != 3 {
+		t.Fatalf("Get returned %d paths after refresh, want 3", len(got))
+	}
+	if _, _, ok := pp.BrokenSince(src, dst, fps[1]); ok {
+		t.Fatal("refresh left the broken mark in place")
 	}
 }
 
-func TestBlockExpires(t *testing.T) {
-	pp, src, dst, _, fps := newBlockTestPool(t, nil, 3)
+func TestBrokenHasNoTimer(t *testing.T) {
+	pp, src, dst, paths, fps := newBlockTestPool(t, nil, 3)
 
-	pp.Block(fps[1], time.Now().Add(20*time.Millisecond), BlockSourceSCMP)
-	time.Sleep(30 * time.Millisecond)
+	pp.MarkBroken(src, dst, fps[1], BlockSourceSCMP)
+
+	pp.Cleanup()
+	pp.Add(src, dst, paths)
+
+	if _, _, ok := pp.BrokenSince(src, dst, fps[1]); !ok {
+		t.Fatal("broken mark vanished without a refresh")
+	}
 
 	got, err := pp.Get(context.Background(), src, dst)
 	if err != nil {
 		t.Fatalf("Get failed: %v", err)
 	}
-	if len(got) != 3 || !hasFingerprint(got, fps[1]) {
-		t.Fatalf("expired block still filters: %d paths", len(got))
-	}
-
-	if _, _, ok := pp.BlockedUntil(fps[1]); ok {
-		t.Fatal("BlockedUntil reports an expired block")
-	}
-
-	pp.Cleanup()
-	pp.mu.Lock()
-	n := len(pp.blocked)
-	pp.mu.Unlock()
-	if n != 0 {
-		t.Fatalf("Cleanup left %d expired blocks", n)
+	if len(got) != 2 || hasFingerprint(got, fps[1]) {
+		t.Fatalf("broken path not filtered: %d paths", len(got))
 	}
 }
 
-func TestAllBlockedFallsBack(t *testing.T) {
+func TestMarkBrokenDoesNotRefresh(t *testing.T) {
+	mock := &MockRetriever{}
+	pp, src, dst, paths, _ := newBlockTestPool(t, mock, 3)
+	mock.PathsToReturn = paths
+
+	before := mock.CallCount.Load()
+
+	pairs, _ := pp.MarkBrokenMatching(func(CachedPath) bool { return true }, BlockSourceSCMP)
+	if len(pairs) != 1 || pairs[0] != (IAPair{Src: src, Dst: dst}) {
+		t.Fatalf("unexpected pairs: %v", pairs)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+
+	if after := mock.CallCount.Load(); after != before {
+		t.Fatalf("marking started a refresh: %d calls, want %d", after, before)
+	}
+}
+
+func TestAllBrokenFallsBack(t *testing.T) {
 	pp, src, dst, _, fps := newBlockTestPool(t, nil, 3)
 
-	until := time.Now().Add(time.Hour)
 	for _, fp := range fps {
-		pp.Block(fp, until, BlockSourceSCMP)
+		pp.MarkBroken(src, dst, fp, BlockSourceSCMP)
 	}
 
 	got, err := pp.Get(context.Background(), src, dst)
@@ -128,11 +146,11 @@ func TestAllBlockedFallsBack(t *testing.T) {
 		t.Fatalf("Get failed: %v", err)
 	}
 	if len(got) != 3 {
-		t.Fatalf("Get returned %d paths when all are blocked, want 3", len(got))
+		t.Fatalf("Get returned %d paths when all are broken, want 3", len(got))
 	}
 }
 
-func TestBlockMatchingByInterface(t *testing.T) {
+func TestMarkBrokenMatchingByInterface(t *testing.T) {
 	pp, src, dst, _, fps := newBlockTestPool(t, nil, 3)
 
 	otherIA, _ := addr.ParseIA("1-ff00:0:999")
@@ -152,32 +170,88 @@ func TestBlockMatchingByInterface(t *testing.T) {
 		}
 	}
 
-	if pairs := pp.BlockMatching(match(otherIA, 2), time.Now().Add(time.Hour), BlockSourceSCMP); len(pairs) != 0 {
+	if pairs, _ := pp.MarkBrokenMatching(match(otherIA, 2), BlockSourceSCMP); len(pairs) != 0 {
 		t.Fatalf("unexpected pairs for foreign IA: %v", pairs)
 	}
 
-	pairs := pp.BlockMatching(match(dst, 2), time.Now().Add(time.Hour), BlockSourceSCMP)
+	pairs, _ := pp.MarkBrokenMatching(match(dst, 2), BlockSourceSCMP)
 	if len(pairs) != 1 || pairs[0] != (IAPair{Src: src, Dst: dst}) {
 		t.Fatalf("unexpected pairs: %v", pairs)
 	}
 
 	for i, fp := range fps {
-		_, _, blocked := pp.BlockedUntil(fp)
-		if blocked != (i == 1) {
-			t.Fatalf("path %d blocked=%v", i, blocked)
+		_, _, broken := pp.BrokenSince(src, dst, fp)
+		if broken != (i == 1) {
+			t.Fatalf("path %d broken=%v", i, broken)
 		}
 	}
 }
 
-func TestBlockedUntilReportsSource(t *testing.T) {
-	pp, _, _, _, fps := newBlockTestPool(t, nil, 2)
+// TestMarkBrokenMatchingReportsFreshPairs checks that a pair counts as fresh only
+// while one of its matching paths was not marked yet.
+func TestMarkBrokenMatchingReportsFreshPairs(t *testing.T) {
+	pp, src, dst, _, _ := newBlockTestPool(t, nil, 3)
+	pair := IAPair{Src: src, Dst: dst}
+	all := func(CachedPath) bool { return true }
 
-	pp.Block(fps[1], time.Now().Add(time.Hour), BlockSourceSCMP)
-	_, src, ok := pp.BlockedUntil(fps[1])
-	if !ok || src != BlockSourceSCMP {
-		t.Fatalf("BlockedUntil source = %q ok=%v", src, ok)
+	steps := []struct {
+		describe  string
+		wantFresh int
+	}{
+		{"first report for all paths", 1},
+		{"same report again", 0},
 	}
-	if _, _, ok := pp.BlockedUntil(fps[0]); ok {
-		t.Fatal("unblocked path reported as blocked")
+	for _, s := range steps {
+		affected, fresh := pp.MarkBrokenMatching(all, BlockSourceSCMP)
+		if len(affected) != 1 || affected[0] != pair || len(fresh) != s.wantFresh {
+			t.Errorf("input: %s\nwant: affected [%v], %d fresh\ngot:  affected %v, fresh %v",
+				s.describe, pair, s.wantFresh, affected, fresh)
+		}
+	}
+}
+
+func TestBrokenSinceReportsSource(t *testing.T) {
+	pp, src, dst, _, fps := newBlockTestPool(t, nil, 2)
+
+	before := time.Now()
+	pp.MarkBroken(src, dst, fps[1], BlockSourceSCMP)
+	after := time.Now()
+
+	since, reason, ok := pp.BrokenSince(src, dst, fps[1])
+	if !ok || reason != BlockSourceSCMP {
+		t.Fatalf("BrokenSince source = %q ok=%v", reason, ok)
+	}
+	if since.Before(before) || since.After(after) {
+		t.Fatalf("since %v outside [%v, %v]", since, before, after)
+	}
+	if _, _, ok := pp.BrokenSince(src, dst, fps[0]); ok {
+		t.Fatal("unmarked path reported as broken")
+	}
+
+	time.Sleep(10 * time.Millisecond)
+	pp.MarkBroken(src, dst, fps[1], BlockSourceSCMP)
+
+	again, _, _ := pp.BrokenSince(src, dst, fps[1])
+	if !again.Equal(since) {
+		t.Fatalf("second mark changed since: %v -> %v", since, again)
+	}
+}
+
+func TestClearBroken(t *testing.T) {
+	pp, src, dst, _, fps := newBlockTestPool(t, nil, 3)
+
+	pp.MarkBroken(src, dst, fps[1], BlockSourceSCMP)
+	pp.ClearBroken(src, dst, fps[1])
+
+	if _, _, ok := pp.BrokenSince(src, dst, fps[1]); ok {
+		t.Fatal("ClearBroken left the mark in place")
+	}
+
+	got, err := pp.Get(context.Background(), src, dst)
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("Get returned %d paths after ClearBroken, want 3", len(got))
 	}
 }
