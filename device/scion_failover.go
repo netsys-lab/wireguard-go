@@ -44,7 +44,9 @@ func (device *Device) failoverConfig() FailoverConfig {
 // ExternalInterfaceDown or InternalConnectivityDown message. For such a message it
 // also marks the cached paths it names as broken until the next refresh of their IA
 // pair replaces the path list, unless SCMP detection is disabled or no path pool is
-// published. It starts no refresh and does not modify the packet.
+// published. A message that marks at least one path for the first time is logged
+// at info level with its kind, IA and interface. It starts no refresh and does not
+// modify the packet.
 func (device *Device) handleSCMPPathFault(pkt []byte) bool {
 	fault, ok := header_parsing.ExtractSCMPPathFault(pkt)
 	if !ok {
@@ -60,19 +62,19 @@ func (device *Device) handleSCMPPathFault(pkt []byte) bool {
 		return true
 	}
 
-	pairs := pool.MarkBrokenMatching(fault.Matches, pathcache.BlockSourceSCMP)
+	affected, fresh := pool.MarkBrokenMatching(fault.Matches, pathcache.BlockSourceSCMP)
 
 	device.scionLog.Debugf(scionlog.ComponentPath,
-		"[SCION-FAILOVER] SCMP path fault %s affected pairs=%d", fault, len(pairs))
+		"[SCION-FAILOVER] SCMP path fault %s affected pairs=%d new=%d",
+		fault, len(affected), len(fresh))
 
-	if len(pairs) == 0 {
-		return true
-	}
-
-	if ok, _ := device.scionErrThrottle.Allow("failover/scmp-path-fault"); ok {
+	// Only reports that mark a path for the first time are logged. A path stays
+	// marked until the next refresh, so this happens at most once per path and
+	// refresh; the reports a router sends for every further packet are not logged.
+	if len(fresh) > 0 {
 		device.scionLog.Infof(scionlog.ComponentPath,
-			"[SCION-FAILOVER] SCMP path fault %s: marked matching paths broken "+
-				"until the next refresh", fault)
+			"[SCION-FAILOVER] SCMP path fault %s: marked paths of %d IA pairs broken "+
+				"until the next refresh", fault, len(fresh))
 	}
 
 	return true

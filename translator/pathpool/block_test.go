@@ -122,7 +122,7 @@ func TestMarkBrokenDoesNotRefresh(t *testing.T) {
 
 	before := mock.CallCount.Load()
 
-	pairs := pp.MarkBrokenMatching(func(CachedPath) bool { return true }, BlockSourceSCMP)
+	pairs, _ := pp.MarkBrokenMatching(func(CachedPath) bool { return true }, BlockSourceSCMP)
 	if len(pairs) != 1 || pairs[0] != (IAPair{Src: src, Dst: dst}) {
 		t.Fatalf("unexpected pairs: %v", pairs)
 	}
@@ -170,11 +170,11 @@ func TestMarkBrokenMatchingByInterface(t *testing.T) {
 		}
 	}
 
-	if pairs := pp.MarkBrokenMatching(match(otherIA, 2), BlockSourceSCMP); len(pairs) != 0 {
+	if pairs, _ := pp.MarkBrokenMatching(match(otherIA, 2), BlockSourceSCMP); len(pairs) != 0 {
 		t.Fatalf("unexpected pairs for foreign IA: %v", pairs)
 	}
 
-	pairs := pp.MarkBrokenMatching(match(dst, 2), BlockSourceSCMP)
+	pairs, _ := pp.MarkBrokenMatching(match(dst, 2), BlockSourceSCMP)
 	if len(pairs) != 1 || pairs[0] != (IAPair{Src: src, Dst: dst}) {
 		t.Fatalf("unexpected pairs: %v", pairs)
 	}
@@ -183,6 +183,29 @@ func TestMarkBrokenMatchingByInterface(t *testing.T) {
 		_, _, broken := pp.BrokenSince(src, dst, fp)
 		if broken != (i == 1) {
 			t.Fatalf("path %d broken=%v", i, broken)
+		}
+	}
+}
+
+// TestMarkBrokenMatchingReportsFreshPairs checks that a pair counts as fresh only
+// while one of its matching paths was not marked yet.
+func TestMarkBrokenMatchingReportsFreshPairs(t *testing.T) {
+	pp, src, dst, _, _ := newBlockTestPool(t, nil, 3)
+	pair := IAPair{Src: src, Dst: dst}
+	all := func(CachedPath) bool { return true }
+
+	steps := []struct {
+		describe  string
+		wantFresh int
+	}{
+		{"first report for all paths", 1},
+		{"same report again", 0},
+	}
+	for _, s := range steps {
+		affected, fresh := pp.MarkBrokenMatching(all, BlockSourceSCMP)
+		if len(affected) != 1 || affected[0] != pair || len(fresh) != s.wantFresh {
+			t.Errorf("input: %s\nwant: affected [%v], %d fresh\ngot:  affected %v, fresh %v",
+				s.describe, pair, s.wantFresh, affected, fresh)
 		}
 	}
 }

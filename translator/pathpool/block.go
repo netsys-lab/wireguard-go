@@ -61,14 +61,13 @@ func (pp *PathPool) MarkBroken(src, dst addr.IA, fp string, reason BlockSource) 
 
 // MarkBrokenMatching marks every cached path, over all IA pairs, for which match
 // returns true as broken (see MarkBroken). It returns the IA pairs that have at least
-// one matching path. match runs under the pool lock and must not call back into the
-// pool. It does not start a refresh.
+// one matching path (affected) and, among them, the pairs in which at least one path
+// was not marked before (fresh). match runs under the pool lock and must not call
+// back into the pool. It does not start a refresh.
 func (pp *PathPool) MarkBrokenMatching(
 	match func(CachedPath) bool, reason BlockSource,
-) []IAPair {
+) (affected, fresh []IAPair) {
 	now := time.Now()
-
-	var affected, fresh []IAPair
 
 	pp.mu.Lock()
 	for k, entry := range pp.cache {
@@ -99,7 +98,7 @@ func (pp *PathPool) MarkBrokenMatching(
 			"[PATHPOOL] paths marked broken source=%s src=%s dst=%s", reason, p.Src, p.Dst)
 	}
 
-	return affected
+	return affected, fresh
 }
 
 // BrokenSince reports when and why the path with fingerprint fp of the IA pair was
