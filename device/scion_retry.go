@@ -51,7 +51,7 @@ func (device *Device) InitSCIONWithBootstrapRetry(
 	options SCIONInitRetryOptions,
 ) error {
 	return device.initSCIONWithBootstrapRetry(ctx, scionConfig, bootstrapURL, options,
-		bootstrap.FetchWithOptions, device.InitSCION)
+		bootstrap.FetchWithOptions, device.initSCIONAttempt)
 }
 
 // fetchFunc downloads the bootstrap files of baseURL into configDir.
@@ -61,6 +61,23 @@ type fetchFunc func(ctx context.Context, baseURL, configDir string, opts bootstr
 // download done by fetch and the start done by initSCION, so that tests can
 // replace both.
 func (device *Device) initSCIONWithBootstrapRetry(
+	ctx context.Context,
+	scionConfig ScionDeviceConfig,
+	bootstrapURL string,
+	options SCIONInitRetryOptions,
+	fetch fetchFunc,
+	initSCION func(ScionDeviceConfig) error,
+) error {
+	err := device.runStartAttempts(ctx, scionConfig, bootstrapURL, options, fetch, initSCION)
+	if err != nil {
+		device.startFailed(err)
+	}
+	return err
+}
+
+// runStartAttempts runs the attempts of initSCIONWithBootstrapRetry and
+// returns its result.
+func (device *Device) runStartAttempts(
 	ctx context.Context,
 	scionConfig ScionDeviceConfig,
 	bootstrapURL string,
@@ -118,6 +135,7 @@ func (device *Device) initSCIONWithBootstrapRetry(
 		}
 
 		device.scionLog.Infof(scionlog.ComponentInit, "SCION bootstrap/init attempt %d started", attempt)
+		device.startAttempt(attempt)
 
 		if bootstrapURL != "" {
 			bootstrapCtx, cancel := context.WithTimeout(ctx, options.BootstrapTimeout)
@@ -136,6 +154,7 @@ func (device *Device) initSCIONWithBootstrapRetry(
 					return err
 				}
 				lastErr = err
+				device.startAttemptFailed(err)
 				device.scionLog.Infof(scionlog.ComponentInit,
 					"SCION bootstrap attempt %d failed: code=%s", attempt, code)
 			} else {
@@ -143,8 +162,10 @@ func (device *Device) initSCIONWithBootstrapRetry(
 
 				if err := initSCION(scionConfig); err != nil {
 					lastErr = initFailed(attempt, err)
+					device.startAttemptFailed(lastErr)
 				} else {
 					device.scionLog.Infof(scionlog.ComponentInit, "SCION initialized after %d attempt(s)", attempt)
+					device.startReady()
 					return nil
 				}
 			}
@@ -155,8 +176,10 @@ func (device *Device) initSCIONWithBootstrapRetry(
 
 			if err := initSCION(scionConfig); err != nil {
 				lastErr = initFailed(attempt, err)
+				device.startAttemptFailed(lastErr)
 			} else {
 				device.scionLog.Infof(scionlog.ComponentInit, "SCION initialized after %d attempt(s)", attempt)
+				device.startReady()
 				return nil
 			}
 		}
