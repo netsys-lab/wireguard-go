@@ -26,6 +26,13 @@ Standard network tools (`ping`, `curl`, `nc`, `iperf3`) run inside the `Client` 
 | `05_mtu_fragmentation.sh` | IP Layer Fragmentation | Validates IP fragmentation handling when payloads exceed tunnel MTU. |
 | `06_concurrent_streams.sh` | NAT Table Concurrency | Validates concurrent connection tracking, multiplexing, and state locking. |
 | `07_failover_link.sh` | Link Loss Rerouting | Validates failover when the inter-AS link of the active path goes down and a router reports it (SCMP). |
+| `08_policy_acl.sh` | Path Policy ACL | A policy that excludes ISD 2: traffic keeps flowing, no data packet crosses ISD 2. |
+| `09_policy_acl_only.sh` | Path Policy Allow List | An allow list that leaves one way: every data packet takes exactly that way. |
+| `10_policy_block.sh` | Path Policy Fail-Closed | A policy without allowed paths and without failover blocks: no reply, no SCION packet leaves the client. |
+| `11_policy_failover.sh` | Path Policy Failover | A policy that finds no path hands over to its failover policy; without one it blocks. |
+| `12_policy_matcher_port.sh` | Path Policy Matchers | A matcher on the destination port sends HTTP over one way and other traffic over another. |
+| `13_policy_link_down.sh` | Path Policy and Link Loss | After a link loss the client only switches to allowed ways; with all allowed ways down it blocks. |
+| `14_policy_selector.sh` | Path of a Flow and Selector | Each UDP flow keeps one path, also with a random path order; the selector `random` spreads flows over several paths. |
 
 ---
 
@@ -64,3 +71,34 @@ Standard network tools (`ping`, `curl`, `nc`, `iperf3`) run inside the `Client` 
   The client logs one line for every report that marks paths for the first time, so the check does not depend on
   earlier reports. The failover lines of the client log after the stop are kept in `failover-link/client-log.txt`.
 * **Expected:** green. The client blocks the paths through the reported interface and switches.
+
+### 6. Path Policies in Real Traffic (`08`–`14`, `lib/policy_common.sh`)
+* **The Issue:** Unit tests show that a policy filters and sorts paths, but not that the client really sends its packets
+  over the chosen path, that it blocks instead of taking a forbidden path, or that a link loss does not lead it around
+  the policy.
+* **Design Decision:** Each test writes its policy to its work directory under the log directory and restarts the
+  translator client with it (`06-wireguard.sh client-up` with `SCION_POLICY_FILE`). On exit, whatever the result, it
+  starts stopped border routers again and restarts the client with the policy of the test environment. The path a
+  packet takes is read from the packet itself: the tests capture the SCION packets the client sends through the tunnel
+  (`tcpdump` on `wg-server`) and `lib/scion_paths.py` decodes their hop fields. Interface IDs are unique in the ring
+  topology, so they name the ASes and links of each path. Ping, HTTP (TCP port 8000) and a UDP datagram (port 32002)
+  are told apart by the protocol and port in the SCION packet.
+* **What they check:** the counts and paths of the captured packets, ping replies, HTTP and UDP delivery, and, when the
+  client logs warnings (`LOG_LEVEL` `verbose` or `debug`), the client's warning when a flow uses its failover policy or
+  is blocked. Each test writes `result.txt` with one line per check to its work directory (`policy-acl`,
+  `policy-acl-only`, `policy-block`, `policy-failover`, `policy-matcher-port`, `policy-link-down`,
+  `policy-selector`).
+* **Path of a flow:** `14_policy_selector.sh` sends 20 UDP datagrams on each of several flows, one flow per source
+  port (40001, 40002, ...), to a port of the target where nothing listens, and reads the path of every packet from the
+  capture by source port (`scion_paths.py --by-src-port`). With `"ordering": ["random"]` (8 flows) every flow must keep
+  one path, although the order of the paths is mixed for every path choice; with `"selector": "random"` (12 flows)
+  every flow must keep one path and the flows together must use at least two of the eight paths to the target.
+* **Longest paths first:** `08` and `09` sort by most hops (`hops_desc`), which prefers the long ways through ISD 2.
+  `08` first runs without the ACL and requires packets through ISD 2, so that the ACL, not the ordering, makes the
+  difference.
+* **Stalls of the test network:** under load all border routers sometimes report their links down for a moment, and
+  the client marks every path broken until the next refresh. `13_policy_link_down.sh` restarts the client (at most three
+  tries) if such a report arrives before its first stop, because the client could not react to the stop.
+* **Timing:** `13_policy_link_down.sh` observes `POLICY_LINK_OBSERVE_S` (default 60) seconds after the first and
+  `POLICY_BLOCK_OBSERVE_S` (default 40) seconds after the second stop.
+* **Expected:** green.
