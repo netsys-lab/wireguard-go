@@ -42,7 +42,7 @@ func (entry *pathsEntry) markLocked(fp string, src BlockSource, now time.Time) b
 // Get leaves broken paths out. The mark stays until a refresh of the pair replaces the
 // path list; it has no timer. A path that is already marked keeps its first time and
 // source. It returns false if the pair has no cached path with this fingerprint. It
-// does not start a refresh.
+// does not start a refresh. A new mark changes the Generation.
 func (pp *PathPool) MarkBroken(src, dst addr.IA, fp string, reason BlockSource) bool {
 	now := time.Now()
 
@@ -54,7 +54,9 @@ func (pp *PathPool) MarkBroken(src, dst addr.IA, fp string, reason BlockSource) 
 		return false
 	}
 
-	entry.markLocked(fp, reason, now)
+	if entry.markLocked(fp, reason, now) {
+		pp.generation.Add(1)
+	}
 
 	return true
 }
@@ -63,7 +65,7 @@ func (pp *PathPool) MarkBroken(src, dst addr.IA, fp string, reason BlockSource) 
 // returns true as broken (see MarkBroken). It returns the IA pairs that have at least
 // one matching path (affected) and, among them, the pairs in which at least one path
 // was not marked before (fresh). match runs under the pool lock and must not call
-// back into the pool. It does not start a refresh.
+// back into the pool. It does not start a refresh. New marks change the Generation.
 func (pp *PathPool) MarkBrokenMatching(
 	match func(CachedPath) bool, reason BlockSource,
 ) (affected, fresh []IAPair) {
@@ -90,6 +92,9 @@ func (pp *PathPool) MarkBrokenMatching(
 		if added {
 			fresh = append(fresh, pair)
 		}
+	}
+	if len(fresh) > 0 {
+		pp.generation.Add(1)
 	}
 	pp.mu.Unlock()
 
@@ -121,13 +126,16 @@ func (pp *PathPool) BrokenSince(src, dst addr.IA, fp string) (time.Time, BlockSo
 }
 
 // ClearBroken removes the broken mark of the path with fingerprint fp of the IA pair.
-// It does nothing if the path is not marked.
+// It does nothing if the path is not marked; removing a mark changes the Generation.
 func (pp *PathPool) ClearBroken(src, dst addr.IA, fp string) {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
 
 	if entry, ok := pp.cache[key{src: src, dst: dst}]; ok {
-		delete(entry.broken, fp)
+		if _, marked := entry.broken[fp]; marked {
+			delete(entry.broken, fp)
+			pp.generation.Add(1)
+		}
 	}
 }
 
