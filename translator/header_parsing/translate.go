@@ -403,11 +403,88 @@ type PathPool interface {
 	Get(ctx context.Context, srcIA, dstIA addr.IA) ([]pathpool.CachedPath, error)
 }
 
-func (t *Translator) ReadOutboundPacket(pkt []byte, dstIP net.IP, srcIP net.IP, hostPort int, isIPv6 bool) ([]byte, error) {
+// ReadOutboundPacket is ReadOutboundPacketWithOverride without a manual path
+// override; the override resolver may still supply one.
+func (t *Translator) ReadOutboundPacket(pkt []byte, dstIP net.IP, srcIP net.IP, hostPort int,
+	isIPv6 bool,
+) ([]byte, PathChoice, error) {
 	return t.ReadOutboundPacketWithOverride(pkt, dstIP, srcIP, hostPort, isIPv6, "")
 }
 
-func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, srcIP net.IP, hostPort int, isIPv6 bool, overrideFP string) ([]byte, error) {
+// ReadOutboundPacketWithOverride is ReadOutboundPacketForFlow with only a
+// manual path override known about the flow; it returns the path choice.
+func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, srcIP net.IP,
+	hostPort int, isIPv6 bool, overrideFP string,
+) ([]byte, PathChoice, error) {
+	out, fp, err := t.ReadOutboundPacketForFlow(pkt, dstIP, srcIP, hostPort, isIPv6,
+		FlowContext{OverrideFP: overrideFP})
+	return out, fp.Choice, err
+}
+
+// FlowContext is what the caller knows about the flow of an outbound packet
+// and what the path lookup needs from it.
+type FlowContext struct {
+	// OverrideFP is the manual path override of the flow; if empty, the
+	// override resolver (SetPathOverrideResolver) may supply one.
+	OverrideFP string
+	// AppMatches are the app_match IDs the app named for the flow; the path
+	// policy matchers use them (pathpolicy.PacketInfo.AppMatches).
+	AppMatches []string
+	// SelectorFingerprint is the path of the flow from the flow's previous
+	// choice (PathChoice.SelectorFingerprint); the flow keeps it while the
+	// policy still allows it. Empty for a new choice.
+	SelectorFingerprint string
+	// Path is the flow's path as the previous full path choice left it; the
+	// packet takes it without a new path choice while it is still valid (see
+	// FlowPath). Nil for a full path choice.
+	Path *FlowPath
+}
+
+// FlowPath is the path a full path choice gave a flow, together with what the
+// choice depended on. A later packet of the flow may take Path without a new
+// path choice while the same policy engine is loaded, the path pool reports
+// the same Generation, the manual override and the traffic class (DSCP) are
+// the same and the path does not expire within flowPathExpiryMargin.
+type FlowPath struct {
+	Choice     PathChoice
+	Path       path.Path
+	Generation uint64
+	OverrideFP string
+	DSCP       uint8
+	Expiry     time.Time
+	// valid is false if the choice may not be reused: no path (blocked or
+	// failed) or a pool without generation.
+	valid bool
+}
+
+// Same reports whether f and o describe the same choice with the same
+// dependencies, so that a caller need not store o again.
+func (f FlowPath) Same(o FlowPath) bool {
+	return f.Choice == o.Choice && f.Generation == o.Generation && f.OverrideFP == o.OverrideFP &&
+		f.DSCP == o.DSCP && f.Expiry.Equal(o.Expiry) && f.valid == o.valid
+}
+
+// flowPathExpiryMargin is how long before its expiry a path of a flow is no
+// longer reused without a path choice, so that the path pool's lookup can
+// start a refresh in time (like the pool's own refresh before expiry).
+const flowPathExpiryMargin = 30 * time.Second
+
+// generationPool is a path pool that counts its changes
+// (pathpool.PathPool.Generation).
+type generationPool interface {
+	Generation() uint64
+}
+
+// ReadOutboundPacketForFlow translates pkt if it is an IPv6 packet to a
+// SCION-mapped destination and returns other packets unchanged. fc says what
+// is known about the packet's flow. Besides the packet it returns the flow's
+// path with how it was chosen (FlowPath.Choice.Decided is false if no path
+// was chosen), which the caller passes in fc.Path for the flow's next
+// packet; on an error the original pkt is returned.
+func (t *Translator) ReadOutboundPacketForFlow(pkt []byte, dstIP net.IP, srcIP net.IP,
+	hostPort int, isIPv6 bool, fc FlowContext,
+) ([]byte, FlowPath, error) {
+	overrideFP := fc.OverrideFP
 	t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] enter pkt=%s srcIP=%s dstIP=%s hostPort=%d isIPv6=%v localIA=%s brAddr=%s overrideFP=%s",
 		packetSummary(pkt),
 		ipString(srcIP),
@@ -424,7 +501,7 @@ func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, sr
 			ipString(dstIP),
 			len(pkt),
 		)
-		return pkt, nil
+		return pkt, FlowPath{}, nil
 	}
 
 	if !IsSCIONMapped(dstIP) {
@@ -432,12 +509,13 @@ func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, sr
 			ipString(dstIP),
 			len(pkt),
 		)
-		return pkt, nil
+		return pkt, FlowPath{}, nil
 	}
 
 	t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] SCION-mapped destination detected dstIP=%s", ipString(dstIP))
 
-	newpkt, nextHop, err := t.TranslateEgressWithOverride(pkt, srcIP, hostPort, nil, overrideFP)
+	var choice FlowPath
+	newpkt, nextHop, err := t.translateEgress(pkt, srcIP, hostPort, nil, fc, &choice)
 	if err != nil {
 		t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] TranslateEgress failed srcIP=%s dstIP=%s hostPort=%d err=%v",
 			ipString(srcIP),
@@ -445,7 +523,7 @@ func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, sr
 			hostPort,
 			err,
 		)
-		return pkt, fmt.Errorf("TranslateEgress failed: %w", err)
+		return pkt, choice, fmt.Errorf("TranslateEgress failed: %w", err)
 	}
 
 	t.log.Debugf(scionlog.ComponentPath, "[READ-OUTBOUND] translated successfully originalLen=%d translatedLen=%d nextHop=%s",
@@ -454,22 +532,50 @@ func (t *Translator) ReadOutboundPacketWithOverride(pkt []byte, dstIP net.IP, sr
 		udpAddrString(nextHop),
 	)
 
-	return newpkt, nil
+	return newpkt, choice, nil
 }
 
-func (t *Translator) getPathFromCache(srcIA, dstIA addr.IA) (path.Path, error) {
-	info := pathpolicy.PacketInfo{SrcIA: srcIA, DstIA: dstIA}
-	return t.getPathFromCacheWithOverride(info, "")
+// PathChoice tells how the path lookup chose the path for one packet.
+type PathChoice struct {
+	// Decided is true if paths were available and a path was chosen (or the
+	// flow was blocked). It is false for same-AS traffic, failed lookups and
+	// packets that were not translated.
+	Decided bool
+	// Engine is the policy engine that decided; nil if no policy was loaded.
+	Engine *pathpolicy.Engine
+	// Decision is the decision of Engine; zero if Engine is nil.
+	Decision pathpolicy.Decision
+	// Fingerprint is the path the packet uses: a manual override found among
+	// the paths, else the path of the flow. It is empty if the policy blocks
+	// the flow.
+	Fingerprint string
+	// SelectorFingerprint is the path of the flow: the path the policy's
+	// selector chose among the allowed paths (pathpolicy.ChoosePath), kept
+	// while it is allowed; also while a manual override replaces it. It is
+	// empty if the policy blocks the flow.
+	SelectorFingerprint string
 }
 
-func (t *Translator) getPathFromCacheWithOverride(info pathpolicy.PacketInfo, overrideFP string) (path.Path, error) {
+// ErrBlockedByPolicy is returned by the path lookup when the path policy
+// allows none of the paths of a flow.
+var ErrBlockedByPolicy = errors.New("blocked by path policy")
+
+// getPathFromCacheWithOverride returns the path for a packet described by info
+// and how it was chosen. The policy engine, if loaded, decides for every
+// packet, also when a manual override is set; a manual override found among
+// the paths is then used instead. Without an override the first path the
+// policy allows is used; if it allows none, ErrBlockedByPolicy is returned.
+// Without an engine the first path is used.
+func (t *Translator) getPathFromCacheWithOverride(info pathpolicy.PacketInfo, overrideFP,
+	flowFP string,
+) (path.Path, PathChoice, error) {
 	srcIA := info.SrcIA
 	dstIA := info.DstIA
 	t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] enter srcIA=%s dstIA=%s", srcIA, dstIA)
 
 	if srcIA == dstIA {
 		t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] same-AS traffic detected srcIA=%s dstIA=%s using empty path", srcIA, dstIA)
-		return path.Path{}, nil
+		return path.Path{}, PathChoice{}, nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -488,7 +594,8 @@ func (t *Translator) getPathFromCacheWithOverride(info pathpolicy.PacketInfo, ov
 			elapsed,
 			err,
 		)
-		return path.Path{}, fmt.Errorf("path cache error for %s -> %s: %w", srcIA, dstIA, err)
+		return path.Path{}, PathChoice{}, fmt.Errorf("path cache error for %s -> %s: %w",
+			srcIA, dstIA, err)
 	}
 
 	t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] cache.Get returned srcIA=%s dstIA=%s elapsed=%s count=%d",
@@ -500,7 +607,7 @@ func (t *Translator) getPathFromCacheWithOverride(info pathpolicy.PacketInfo, ov
 
 	if len(CachedPaths) == 0 {
 		t.log.Debugf(scionlog.ComponentPath, "[PATHLOOKUP] no paths available srcIA=%s dstIA=%s", srcIA, dstIA)
-		return path.Path{}, fmt.Errorf("no paths for %s -> %s", srcIA, dstIA)
+		return path.Path{}, PathChoice{}, fmt.Errorf("no paths for %s -> %s", srcIA, dstIA)
 	}
 
 	if t.log.Enabled(scionlog.LogDebug, scionlog.ComponentPath) {
@@ -530,16 +637,22 @@ func (t *Translator) getPathFromCacheWithOverride(info pathpolicy.PacketInfo, ov
 		}
 	}
 
-	//Path Selection Criteria
-	//1. If manual override is specified, look for matching fingerprint in CachedPaths.
-	//2. Otherwise use policy engine if available, or select first valid path.
+	// Path selection: the policy decides first, so that the flow keeps its
+	// decision also while a manual override is in use; a manual override found
+	// among the paths then replaces the policy's path.
+	choice := PathChoice{Decided: true, Engine: t.policyEngine.Load()}
 	var selectedcachedpath pathpool.CachedPath
-	var overrideFound bool
+	var allowed bool
+	selectedcachedpath, choice.Decision, allowed = t.selectPathWithPolicy(choice.Engine,
+		CachedPaths, info, flowFP)
+	if allowed {
+		choice.SelectorFingerprint = selectedcachedpath.Fingerprint
+	}
 	if overrideFP != "" {
+		overrideFound := false
 		for _, cp := range CachedPaths {
 			if cp.Fingerprint == overrideFP {
-				selectedcachedpath = cp
-				overrideFound = true
+				selectedcachedpath, allowed, overrideFound = cp, true, true
 				t.log.Debugf(scionlog.ComponentPath, "[PATHPOOL] using manual flow path override fp=%s nextHop=%v", cp.Fingerprint, cp.NextHop)
 				break
 			}
@@ -549,12 +662,11 @@ func (t *Translator) getPathFromCacheWithOverride(info pathpolicy.PacketInfo, ov
 		}
 	}
 
-	if !overrideFound {
-		if t.policyEngine.Load() != nil {
-			selectedcachedpath = t.selectPathWithPolicy(CachedPaths, info)
-		} else {
-			selectedcachedpath = selectPath(CachedPaths)
-		}
+	// The policy allows none of the paths: the flow is blocked. Return before
+	// the debug output below, which needs a path.
+	if !allowed {
+		return path.Path{}, choice, fmt.Errorf("%w: no allowed path for %s -> %s",
+			ErrBlockedByPolicy, srcIA, dstIA)
 	}
 
 	if t.log.Enabled(scionlog.LogDebug, scionlog.ComponentPath) {
@@ -588,46 +700,62 @@ func (t *Translator) getPathFromCacheWithOverride(info pathpolicy.PacketInfo, ov
 	//Extract snet path.Path including type assertion
 	selectedPath, ok := selectedcachedpath.Path.(path.Path)
 	if !ok {
-		return path.Path{}, fmt.Errorf("path type assertion failed for %s -> %s", srcIA, dstIA)
+		return path.Path{}, PathChoice{}, fmt.Errorf("path type assertion failed for %s -> %s",
+			srcIA, dstIA)
 	}
 
-	return selectedPath, nil
+	choice.Fingerprint = selectedcachedpath.Fingerprint
+	return selectedPath, choice, nil
 }
 
-func selectPath(paths []pathpool.CachedPath) pathpool.CachedPath {
-	return paths[0]
+// pathForFlow returns the path for a packet described by info, with the
+// manual override overrideFP, and the flow's path to pass on to the flow's
+// next packet. While fc.Path is still valid (see FlowPath) it returns that
+// path without asking the path pool and the policy; otherwise it makes the
+// full path choice (getPathFromCacheWithOverride, keeping
+// fc.SelectorFingerprint if allowed). A pool without Generation always gets
+// the full path choice.
+func (t *Translator) pathForFlow(info pathpolicy.PacketInfo, overrideFP string, fc FlowContext,
+) (path.Path, FlowPath, error) {
+	gp, hasGen := t.cache.(generationPool)
+	var gen uint64
+	if hasGen {
+		gen = gp.Generation()
+	}
+	if prev := fc.Path; prev != nil && prev.valid && hasGen && prev.Generation == gen &&
+		prev.Choice.Engine == t.policyEngine.Load() && prev.OverrideFP == overrideFP &&
+		prev.DSCP == info.DSCP &&
+		(prev.Expiry.IsZero() || time.Now().Add(flowPathExpiryMargin).Before(prev.Expiry)) {
+		return prev.Path, *prev, nil
+	}
+
+	p, choice, err := t.getPathFromCacheWithOverride(info, overrideFP, fc.SelectorFingerprint)
+	fp := FlowPath{Choice: choice, Path: p, Generation: gen, OverrideFP: overrideFP,
+		DSCP: info.DSCP, Expiry: p.Meta.Expiry}
+	fp.valid = err == nil && hasGen && choice.Fingerprint != ""
+	return p, fp, err
 }
 
-func (t *Translator) selectPathWithPolicy(paths []pathpool.CachedPath, info pathpolicy.PacketInfo) pathpool.CachedPath {
-	engine := t.policyEngine.Load()
+// selectPathWithPolicy returns the path of the flow among the paths engine
+// allows for info (pathpolicy.ChoosePath with the decision's selector and the
+// flow's previous path flowFP) and the engine's decision. ok is false if the
+// policy allows none of the paths. With a nil engine it chooses among all
+// paths like the empty selector and returns a zero decision.
+func (t *Translator) selectPathWithPolicy(engine *pathpolicy.Engine, paths []pathpool.CachedPath,
+	info pathpolicy.PacketInfo, flowFP string,
+) (cp pathpool.CachedPath, d pathpolicy.Decision, ok bool) {
 	if engine == nil {
-		return paths[0]
+		return pathpolicy.ChoosePath(pathpolicy.SelectorFirst, paths, flowFP),
+			pathpolicy.Decision{}, true
 	}
-
-	selected, decision := engine.SelectPathsWithDecision(info, paths)
-	if len(selected) > 0 {
-		return selected[0]
+	selected, d := engine.SelectPathsWithDecision(info, paths)
+	if len(selected) == 0 {
+		t.log.Debugf(scionlog.ComponentPathEngine,
+			"[PATHPOLICY] policy=%q allows none of %d paths (blocked, dropping packet)",
+			d.ActivePolicyName, len(paths))
+		return pathpool.CachedPath{}, d, false
 	}
-
-	if decision.SelectionReason == pathpolicy.ReasonBlockedFallback {
-		t.log.Debugf(scionlog.ComponentPathEngine, "[PATHPOLICY] policy=%q yielded 0 paths and no failover (fail-closed, dropping packet)", decision.PolicyName)
-		return pathpool.CachedPath{}
-	}
-
-	// Fallback: if policy yields nothing, use first available.
-	t.log.Debugf(scionlog.ComponentPathEngine, "[PATHPOLICY] policy yielded 0 paths, falling back to first-valid")
-	return paths[0]
-}
-
-// SelectPathsWithFullInfo applies the policy engine with full packet metadata
-// for fine-grained matcher evaluation. Called from TranslateEgress after
-// the packet has been parsed so protocol, ports, and DSCP are known.
-func (t *Translator) SelectPathsWithFullInfo(paths []pathpool.CachedPath, info pathpolicy.PacketInfo) []pathpool.CachedPath {
-	engine := t.policyEngine.Load()
-	if engine == nil {
-		return paths
-	}
-	return engine.SelectPaths(info, paths)
+	return pathpolicy.ChoosePath(d.Selector, selected, flowFP), d, true
 }
 
 type GetPathFunc func(srcIA, dstIA addr.IA) (path.Path, error)
@@ -665,6 +793,18 @@ func (t *Translator) TranslateEgress(pktData []byte, hostIP net.IP, hostPort int
 //
 // A panic while decoding the packet is recovered and returned as an error.
 func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, hostPort int, getPath GetPathFunc, overrideFP string) (out []byte, nextHop *net.UDPAddr, err error) {
+	return t.translateEgress(pktData, hostIP, hostPort, getPath,
+		FlowContext{OverrideFP: overrideFP}, nil)
+}
+
+// translateEgress is TranslateEgressWithOverride with what is known about the
+// packet's flow in fc (manual override, app_match IDs for the matchers, the
+// flow's path); if choice is not nil, it receives the flow's path and how it
+// was chosen (only when the path comes from the path pool, see pathForFlow).
+func (t *Translator) translateEgress(pktData []byte, hostIP net.IP, hostPort int,
+	getPath GetPathFunc, fc FlowContext, choice *FlowPath,
+) (out []byte, nextHop *net.UDPAddr, err error) {
+	overrideFP := fc.OverrideFP
 	defer func() {
 		if r := recover(); r != nil {
 			out, nextHop, err = nil, nil, fmt.Errorf("panic while decoding packet: %v", r)
@@ -731,9 +871,13 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 		overrideFP = t.overrideResolver(pktData, srcIA, dstIA)
 	}
 
+	// Protocol for the policy matchers: ICMPv6 leaves the tunnel as SCMP, so a
+	// matcher on "scmp" covers it; other protocols stay empty.
 	var l4Proto string
 	var l4SrcPort, l4DstPort uint16
 	switch ip6.NextHeader {
+	case layers.IPProtocolICMPv6:
+		l4Proto = "scmp"
 	case layers.IPProtocolUDP:
 		l4Proto = "udp"
 		if fast {
@@ -759,21 +903,26 @@ func (t *Translator) TranslateEgressWithOverride(pktData []byte, hostIP net.IP, 
 	}
 
 	pktInfo := pathpolicy.PacketInfo{
-		SrcIA:    srcIA,
-		DstIA:    dstIA,
-		SrcIP:    srcHost,
-		DstIP:    host,
-		SrcPort:  l4SrcPort,
-		DstPort:  l4DstPort,
-		Protocol: l4Proto,
-		DSCP:     tc >> 2,
+		SrcIA:      srcIA,
+		DstIA:      dstIA,
+		SrcIP:      srcHost,
+		DstIP:      host,
+		SrcPort:    l4SrcPort,
+		DstPort:    l4DstPort,
+		Protocol:   l4Proto,
+		DSCP:       tc >> 2,
+		AppMatches: fc.AppMatches,
 	}
 
 	var selectedPath path.Path
 	if getPath != nil {
 		selectedPath, err = getPath(srcIA, dstIA)
 	} else {
-		selectedPath, err = t.getPathFromCacheWithOverride(pktInfo, overrideFP)
+		var c FlowPath
+		selectedPath, c, err = t.pathForFlow(pktInfo, overrideFP, fc)
+		if choice != nil {
+			*choice = c
+		}
 	}
 
 	if err != nil {

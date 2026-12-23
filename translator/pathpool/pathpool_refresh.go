@@ -78,6 +78,7 @@ func (pp *PathPool) RefreshAsync(src, dst addr.IA, reason string) RefreshStatus 
 // It calls the retriever, updates the cache or lastError state, clears the
 // in-flight entry, and calls the refresh callback after a successful update.
 // The inflight entry is deleted on every exit path (success, error, no paths).
+// A successful update changes the Generation.
 func (pp *PathPool) refreshWorker(src, dst addr.IA, reason string, refreshID uint64) {
 	k := key{src: src, dst: dst}
 	refreshStart := time.Now()
@@ -159,6 +160,10 @@ func (pp *PathPool) refreshWorker(src, dst addr.IA, reason string, refreshID uin
 	}
 
 	entry.paths = fresh
+	// New path objects start unmarked, like a fresh path list from the daemon.
+	entry.broken = nil
+	pp.generation.Add(1)
+	delete(pp.allBlockedWarned, k)
 
 	entry.lastRefresh = time.Now()
 	entry.lastError = nil

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/scionproto/scion/pkg/addr"
@@ -96,6 +97,9 @@ type pathsEntry struct {
 	paths       []CachedPath
 	lastRefresh time.Time
 	lastError   error
+	// broken marks paths of this entry by fingerprint. A refresh replaces the
+	// path list and clears the marks, like a new path list from the daemon.
+	broken map[string]brokenMark
 }
 
 // PathPool caches SCION paths between IA pairs.
@@ -106,10 +110,8 @@ type PathPool struct {
 	inflight map[key]*inflightRefresh
 	known    map[key]struct{}
 
-	// blocked holds path blocks by fingerprint; they outlive refreshes.
-	blocked map[string]blockEntry
-	// allBlockedWarned marks IA pairs whose "all paths blocked" warning was logged
-	// in the current blocking phase.
+	// allBlockedWarned marks IA pairs whose "all paths broken" warning was logged
+	// in the current phase.
 	allBlockedWarned map[key]struct{}
 
 	closed    chan struct{}
@@ -119,6 +121,9 @@ type PathPool struct {
 	onRefresh RefreshCallback
 
 	log *scionlog.Logger
+
+	// generation counts the changes of the cached paths (see Generation).
+	generation atomic.Uint64
 
 	refreshIDCounter    uint64
 	refreshInterval     time.Duration
@@ -141,7 +146,6 @@ func NewPathPool(retriever PathRetriever, log *scionlog.Logger) *PathPool {
 		cache:               make(map[key]*pathsEntry),
 		inflight:            make(map[key]*inflightRefresh),
 		known:               make(map[key]struct{}),
-		blocked:             make(map[string]blockEntry),
 		allBlockedWarned:    make(map[key]struct{}),
 		closed:              make(chan struct{}),
 		retriever:           retriever,
@@ -159,7 +163,8 @@ func NewPathPool(retriever PathRetriever, log *scionlog.Logger) *PathPool {
 
 // Add manually appends paths to the cache without replacing existing entries.
 // This is useful for tests or manual insertion. Normal refresh logic replaces
-// old paths instead of appending.
+// old paths instead of appending. Adding a path not cached yet changes the
+// Generation.
 func (pp *PathPool) Add(src, dst addr.IA, paths []snet.Path) {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
@@ -173,11 +178,16 @@ func (pp *PathPool) Add(src, dst addr.IA, paths []snet.Path) {
 		pp.cache[k] = entry
 	}
 
+	added := false
 	for _, p := range paths {
 		wrapped := WrapSnetPath(src, dst, p)
 		if !contains(entry.paths, wrapped.Fingerprint) {
 			entry.paths = append(entry.paths, wrapped)
+			added = true
 		}
+	}
+	if added {
+		pp.generation.Add(1)
 	}
 
 	entry.lastRefresh = time.Now()
@@ -188,7 +198,8 @@ func (pp *PathPool) Add(src, dst addr.IA, paths []snet.Path) {
 
 // GetCached performs a cache-only lookup for valid paths.
 // It never fetches paths from the network. Expired paths are removed lazily,
-// and a copy of the valid cached paths is returned to the caller.
+// and a copy of the valid cached paths is returned to the caller. Removing an
+// expired path changes the Generation.
 func (pp *PathPool) GetCached(src, dst addr.IA) []CachedPath {
 	k := key{src: src, dst: dst}
 
@@ -202,8 +213,7 @@ func (pp *PathPool) GetCached(src, dst addr.IA) []CachedPath {
 		return nil
 	}
 
-	valid := filterValid(entry.paths)
-	entry.paths = valid
+	valid := pp.dropExpiredLocked(entry)
 
 	if len(valid) == 0 {
 		return nil
@@ -262,8 +272,9 @@ func (pp *PathPool) GetStatus(src, dst addr.IA) PathStatus {
 // If valid paths exist but are close to expiry, the valid paths are returned
 // immediately and a background refresh is scheduled.
 //
-// Paths with an active block (see Block) are left out. If every valid path is blocked,
-// all valid paths are returned and a warning is logged once per blocking phase.
+// Paths marked broken (see MarkBroken) are left out. If every valid path is marked,
+// all valid paths are returned and a warning is logged once per phase. Removing an
+// expired path changes the Generation.
 func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, error) {
 	_ = ctx
 
@@ -284,20 +295,19 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 	var refreshSoon, warnAllBlocked bool
 
 	if ok && len(entry.paths) > 0 {
-		valid = filterValid(entry.paths)
-		entry.paths = valid
+		valid = pp.dropExpiredLocked(entry)
 
 		if len(valid) > 0 {
 			refreshSoon = shouldRefreshSoon(valid, pp.refreshBeforeExpiry)
 
 			// Copy while the lock is held; refreshWorker may rewrite the entry afterwards.
-			if len(pp.blocked) == 0 {
+			if len(entry.broken) == 0 {
 				result = make([]CachedPath, len(valid))
 				copy(result, valid)
 			} else {
-				// Blocked paths are left out; if all are blocked, all are returned.
+				// Broken paths are left out; if all are broken, all are returned.
 				var allBlocked bool
-				result, allBlocked = pp.filterBlockedLocked(valid, lookupStart)
+				result, allBlocked = filterBrokenLocked(entry, valid)
 				if allBlocked {
 					if _, warned := pp.allBlockedWarned[k]; !warned {
 						pp.allBlockedWarned[k] = struct{}{}
@@ -314,7 +324,7 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 
 	if warnAllBlocked {
 		pp.log.Warnf(scionlog.ComponentPath,
-			"[PATHPOOL] all paths blocked src=%s dst=%s action=use-blocked-paths", src, dst)
+			"[PATHPOOL] all paths broken src=%s dst=%s action=use-broken-paths", src, dst)
 	}
 
 	lookupDur := time.Since(lookupStart)
@@ -338,20 +348,39 @@ func (pp *PathPool) Get(ctx context.Context, src, dst addr.IA) ([]CachedPath, er
 	return nil, ErrPathPending
 }
 
-// Cleanup removes expired paths and expired blocks from all cache entries.
-// Empty cache entries are deleted to keep the PathPool small.
+// Cleanup removes expired paths from all cache entries.
+// Empty cache entries are deleted to keep the PathPool small. Removing an
+// expired path changes the Generation.
 func (pp *PathPool) Cleanup() {
 	pp.mu.Lock()
 	defer pp.mu.Unlock()
 
-	pp.dropExpiredBlocksLocked(time.Now())
-
 	for k, entry := range pp.cache {
-		entry.paths = filterValid(entry.paths)
-		if len(entry.paths) == 0 {
+		if len(pp.dropExpiredLocked(entry)) == 0 {
 			delete(pp.cache, k)
 		}
 	}
+}
+
+// dropExpiredLocked removes the expired paths of entry (see filterValid) and
+// returns the paths left; the generation counts a removal. The caller holds
+// pp.mu.
+func (pp *PathPool) dropExpiredLocked(entry *pathsEntry) []CachedPath {
+	valid := filterValid(entry.paths)
+	if len(valid) != len(entry.paths) {
+		pp.generation.Add(1)
+	}
+	entry.paths = valid
+	return valid
+}
+
+// Generation returns a number that changes whenever the paths the pool hands
+// out may have changed: paths added, refreshed or expired, or a broken mark
+// set or cleared, for any IA pair. A caller that remembers a path together
+// with the generation can use the path without asking the pool again while
+// the generation is the same and the path has not expired.
+func (pp *PathPool) Generation() uint64 {
+	return pp.generation.Load()
 }
 
 // cleanupLoop periodically runs Cleanup until the PathPool is closed.

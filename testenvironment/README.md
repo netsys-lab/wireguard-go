@@ -125,9 +125,19 @@ sudo ../integration-tests/run_all.sh
 | `04_udp_echo.sh` | UDP request/response |
 | `05_mtu_fragmentation.sh` | an oversized ping (1450 bytes) must be answered with ICMPv6 Packet Too Big (MTU 1280) |
 | `06_concurrent_streams.sh` | 8 parallel iperf3 TCP streams |
-| `07_failover.sh` | ping continues while border router `br1-64512-1` is stopped (it does not yet check that the active path was the one stopped) |
+| `07_failover_link.sh` | the far end of the active path's first inter-AS link is stopped; the client switches after the SCMP report |
+| `08_policy_acl.sh` | path policy excluding ISD 2: traffic flows, no data packet crosses ISD 2 |
+| `09_policy_acl_only.sh` | path policy allow list: every data packet takes the one allowed way |
+| `10_policy_block.sh` | path policy without allowed paths or failover: no reply, no SCION packet leaves the client |
+| `11_policy_failover.sh` | path policy without paths uses its failover policy; without one it blocks |
+| `12_policy_matcher_port.sh` | matcher on the destination port: HTTP and UDP take different ways |
+| `13_policy_link_down.sh` | link losses with a path policy: switch only to allowed ways, block when none is left |
+| `14_policy_selector.sh` | each UDP flow keeps one path, also with a random path order; the selector `random` spreads flows |
 
-Expected result: `Results: 7 passed, 0 failed.`
+The policy tests restart the client with their own policy and restore it afterwards; details in
+`../integration-tests/README.md`.
+
+Expected result: `Results: 14 passed, 0 failed.`
 
 ## 5. Benchmarks
 

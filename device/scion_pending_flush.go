@@ -1,12 +1,17 @@
 package device
 
 import (
+	"errors"
 	"net"
 	"time"
 
 	"github.com/scionproto/scion/pkg/addr"
 	"golang.org/x/net/ipv6"
+
+	"golang.zx2c4.com/wireguard/flow"
 	"golang.zx2c4.com/wireguard/scionlog"
+	"golang.zx2c4.com/wireguard/translator/header_parsing"
+	"golang.zx2c4.com/wireguard/translator/pathpool"
 )
 
 /*
@@ -49,9 +54,21 @@ func (device *Device) OnPathReady(src, dst addr.IA) {
 		len(packets), src, dst, flushDur.Milliseconds())
 }
 
+// flushOnePendingSCION sends a packet from the pending queue once paths are
+// ready (see sendMappedPacket). A packet whose path is still pending is
+// dropped, not queued again.
 func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 	device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=flushing age=%s", p.packetID, time.Since(p.created))
+	device.sendMappedPacket(p, 0, false)
+}
 
+// sendMappedPacket translates the IPv6 packet p to a SCION-mapped destination
+// and queues it for encryption to the peer of its original destination.
+// flowID is the packet's flow; with 0 the translation looks the flow up by the
+// packet. The flow's manual path override applies. If no path is ready yet,
+// requeue puts the packet into the pending queue, otherwise it is dropped;
+// packets that cannot be translated or have no peer are dropped and logged.
+func (device *Device) sendMappedPacket(p pendingSCIONPacket, flowID flow.ID, requeue bool) {
 	tr := device.scionTranslator()
 	if tr == nil {
 		device.scionLog.ErrorfEvery(device.scionErrThrottle,
@@ -94,9 +111,14 @@ func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 		device.scionLog.Debugf(scionlog.ComponentEgressLifecycle, "[SCION-EGRESS] packetId=%d event=peer-selected-original-dst lookupDst=%s", p.packetID, dstIP.String())
 
 		start := time.Now()
-		newpkt, err := tr.ReadOutboundPacket(p.packet, dstIP, srcIP, p.hostPort, true)
+		newpkt, err := device.translateMappedEgress(tr, p.packet, dstIP, srcIP, p.hostPort, flowID,
+			device.flowOverride(flowID))
 		translateDur := time.Since(start)
 		if err != nil {
+			if requeue && errors.Is(err, pathpool.ErrPathPending) {
+				device.requeuePending(tr, dstIP, p)
+				return
+			}
 			device.scionLog.ErrorfEvery(device.scionErrThrottle,
 				"translation-failed/translate", scionlog.ComponentEgressLifecycle,
 				"[SCION-EGRESS] packetId=%d event=translation-failed duration=%v err=%v",
@@ -116,6 +138,45 @@ func (device *Device) flushOnePendingSCION(p pendingSCIONPacket) {
 			"[SCION-EGRESS] packetId=%d event=translation-failed reason=unsupported-ip-version version=%d",
 			p.packetID, p.packet[0]>>4)
 	}
+}
+
+// requeuePending puts p, a packet to the SCION-mapped dstIP, into the pending
+// queue of its IA pair, to be sent by OnPathReady. Without a mapping or a
+// pending queue the packet is dropped and logged.
+func (device *Device) requeuePending(tr *header_parsing.Translator, dstIP net.IP,
+	p pendingSCIONPacket,
+) {
+	mapped, err := tr.MappedDestinationFor(dstIP)
+	if err != nil {
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"translation-failed/ia-extract", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] packetId=%d event=translation-failed reason=ia-extract err=%v",
+			p.packetID, err)
+		return
+	}
+	pending := device.scionPending()
+	if pending == nil {
+		device.scionLog.ErrorfEvery(device.scionErrThrottle,
+			"translation-failed/pending-nil", scionlog.ComponentEgressLifecycle,
+			"[SCION-EGRESS] packetId=%d event=translation-failed reason=pending-nil srcIA=%s dstIA=%s",
+			p.packetID, mapped.SrcIA, mapped.DstIA)
+		return
+	}
+	pending.Enqueue(mapped.SrcIA, mapped.DstIA, p.packet, true, p.hostPort, p.packetID)
+	device.scionLog.Debugf(scionlog.ComponentEgressLifecycle,
+		"[SCION-EGRESS] packetId=%d event=queued-pending src=%s dst=%s bytes=%d",
+		p.packetID, mapped.SrcIA, mapped.DstIA, len(p.packet))
+}
+
+// flowOverride returns the manual path override of flowID, or "" if the flow
+// has none or flowID is 0.
+func (device *Device) flowOverride(flowID flow.ID) string {
+	if flowID == 0 {
+		return ""
+	}
+	device.flowOverrideMu.RLock()
+	defer device.flowOverrideMu.RUnlock()
+	return device.flowOverrides[flowID]
 }
 
 func (device *Device) QueueOutboundPacket(peer *Peer, pkt []byte, packetID uint64) {

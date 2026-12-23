@@ -1,8 +1,11 @@
 package device
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,13 +45,6 @@ func TestFailoverConfigFromEnv(t *testing.T) {
 	cfg := ScionDeviceConfigFromEnv().Failover
 	if !cfg.DisableSCMP {
 		t.Errorf("ScionDeviceConfigFromEnv failover = %+v", cfg)
-	}
-
-	if d := (FailoverConfig{}).blockDuration(); d != 60*time.Second {
-		t.Errorf("default block duration = %v, want 60s", d)
-	}
-	if d := (FailoverConfig{BlockDuration: time.Second}).blockDuration(); d != time.Second {
-		t.Errorf("block duration = %v, want 1s", d)
 	}
 }
 
@@ -138,26 +134,27 @@ func newFailoverTestDevice(t *testing.T, cfg FailoverConfig) (
 }
 
 func TestHandleSCMPPathFaultBlocks(t *testing.T) {
-	d, _, dst, paths := newFailoverTestDevice(t, FailoverConfig{})
+	d, src, dst, paths := newFailoverTestDevice(t, FailoverConfig{})
 	pkt := buildExtIfDownPacket(t, dst, 1)
 
 	d.handleSCMPPathFault(pkt)
 
 	pool := d.scionPathPool()
-	if _, src, ok := pool.BlockedUntil(paths[0].Fingerprint); !ok || src != pathcache.BlockSourceSCMP {
-		t.Fatalf("path 1 not blocked by SCMP (ok=%v src=%q)", ok, src)
+	if _, reason, ok := pool.BrokenSince(src, dst, paths[0].Fingerprint); !ok ||
+		reason != pathcache.BlockSourceSCMP {
+		t.Fatalf("path 1 not marked broken by SCMP (ok=%v src=%q)", ok, reason)
 	}
-	if _, _, ok := pool.BlockedUntil(paths[1].Fingerprint); ok {
-		t.Fatal("path 2 must not be blocked")
+	if _, _, ok := pool.BrokenSince(src, dst, paths[1].Fingerprint); ok {
+		t.Fatal("path 2 must not be marked broken")
 	}
 }
 
 func TestHandleSCMPPathFaultDisabled(t *testing.T) {
-	d, _, dst, paths := newFailoverTestDevice(t, FailoverConfig{DisableSCMP: true})
+	d, src, dst, paths := newFailoverTestDevice(t, FailoverConfig{DisableSCMP: true})
 
 	d.handleSCMPPathFault(buildExtIfDownPacket(t, dst, 1))
 
-	if _, _, ok := d.scionPathPool().BlockedUntil(paths[0].Fingerprint); ok {
+	if _, _, ok := d.scionPathPool().BrokenSince(src, dst, paths[0].Fingerprint); ok {
 		t.Fatal("path blocked although SCMP detection is disabled")
 	}
 }
@@ -178,7 +175,7 @@ func TestFlowPathsShowsBlockedPaths(t *testing.T) {
 	if len(res.Paths) != 2 || res.Paths[0].Fingerprint != paths[0].Fingerprint {
 		t.Fatalf("unexpected unblocked listing: %+v", res.Paths)
 	}
-	if res.Paths[0].BlockedUntil != "" || res.Paths[0].BlockReason != "" {
+	if res.Paths[0].BrokenSince != "" || res.Paths[0].BlockReason != "" {
 		t.Fatal("unblocked path must carry no block fields")
 	}
 
@@ -195,8 +192,125 @@ func TestFlowPathsShowsBlockedPaths(t *testing.T) {
 	if blocked.Fingerprint != paths[0].Fingerprint || blocked.BlockReason != "scmp" {
 		t.Fatalf("blocked path not reported: %+v", blocked)
 	}
-	until, err := time.Parse(time.RFC3339, blocked.BlockedUntil)
-	if err != nil || time.Until(until) <= 0 {
-		t.Fatalf("invalid blockedUntil %q (%v)", blocked.BlockedUntil, err)
+	since, err := time.Parse(time.RFC3339, blocked.BrokenSince)
+	if err != nil || time.Since(since) < -time.Second {
+		t.Fatalf("invalid brokenSince %q (%v)", blocked.BrokenSince, err)
+	}
+}
+
+// TestOverrideClearsBroken verifies that a manual path choice removes the broken mark
+// of the chosen path.
+func TestOverrideClearsBroken(t *testing.T) {
+	d, src, dst, paths := newFailoverTestDevice(t, FailoverConfig{})
+	d.flowManager = flow.NewManager()
+
+	snap, _ := d.flowManager.ObserveTx(flow.PacketMetadata{
+		IPVersion:    4,
+		Protocol:     flow.ProtocolTCP,
+		Source:       flow.Endpoint{Addr: netip.MustParseAddr("10.0.0.2"), Port: 40000},
+		Destination:  flow.Endpoint{Addr: netip.MustParseAddr("1.1.1.1"), Port: 443},
+		TrafficClass: flow.ClassMappedSCION,
+	}, 60, flow.EgressSCION)
+	d.rememberSCIONEgress(snap.ID, src, dst)
+
+	d.handleSCMPPathFault(buildExtIfDownPacket(t, dst, 1))
+
+	pool := d.scionPathPool()
+	if _, _, ok := pool.BrokenSince(src, dst, paths[0].Fingerprint); !ok {
+		t.Fatal("path 1 not marked broken")
+	}
+
+	if err := d.SetFlowPathOverride(snap.ID, paths[0].Fingerprint); err != nil {
+		t.Fatalf("SetFlowPathOverride: %v", err)
+	}
+
+	if _, _, ok := pool.BrokenSince(src, dst, paths[0].Fingerprint); ok {
+		t.Fatal("override left the broken mark in place")
+	}
+}
+
+func TestHandleSCMPPathFaultReportsFault(t *testing.T) {
+	for _, cfg := range []FailoverConfig{{}, {DisableSCMP: true}} {
+		d, _, dst, _ := newFailoverTestDevice(t, cfg)
+
+		if !d.handleSCMPPathFault(buildExtIfDownPacket(t, dst, 1)) {
+			t.Fatalf("interface-down message not reported as path fault (cfg=%+v)", cfg)
+		}
+		if d.handleSCMPPathFault([]byte{0x45, 0, 0, 20}) {
+			t.Fatalf("garbage reported as path fault (cfg=%+v)", cfg)
+		}
+	}
+}
+
+func TestDropSCMPPathFault(t *testing.T) {
+	cases := []struct {
+		fault bool
+		class flow.TrafficClass
+		want  bool
+	}{
+		{true, flow.ClassMappedSCION, true},
+		{true, flow.ClassNativeSCION, false},
+		{false, flow.ClassMappedSCION, false},
+		{false, flow.ClassNativeSCION, false},
+	}
+	for _, c := range cases {
+		if got := dropSCMPPathFault(c.fault, c.class); got != c.want {
+			t.Errorf("dropSCMPPathFault(%v, %v) = %v, want %v", c.fault, c.class, got, c.want)
+		}
+	}
+}
+
+// failoverLines returns the "[SCION-FAILOVER]" lines a capturing logger collected.
+func failoverLines(all []string) []string {
+	var out []string
+	for _, l := range all {
+		if strings.Contains(l, "[SCION-FAILOVER]") {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// TestHandleSCMPPathFaultLogsEachNewMark checks that every report that marks paths
+// as broken for the first time is logged with its kind and interface, also when
+// two links fail within a short time, and that repeated reports for paths that are
+// already marked are not logged again.
+func TestHandleSCMPPathFaultLogsEachNewMark(t *testing.T) {
+	d, _, dst, _ := newFailoverTestDevice(t, FailoverConfig{})
+	var mu sync.Mutex
+	var lines []string
+	capture := func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	d.scionLog = scionlog.NewLogger(capture, capture)
+
+	steps := []struct {
+		ifID     uint64
+		wantNew  bool
+		describe string
+	}{
+		{1, true, "first report for interface 1"},
+		{2, true, "first report for interface 2, right after interface 1"},
+		{1, false, "repeated report for interface 1"},
+	}
+	for _, s := range steps {
+		mu.Lock()
+		before := len(failoverLines(lines))
+		mu.Unlock()
+
+		d.handleSCMPPathFault(buildExtIfDownPacket(t, dst, s.ifID))
+
+		mu.Lock()
+		got := failoverLines(lines)[before:]
+		mu.Unlock()
+		want := fmt.Sprintf("ExternalInterfaceDown ia=%s ifid=%d", dst, s.ifID)
+		switch {
+		case s.wantNew && (len(got) != 1 || !strings.Contains(got[0], want)):
+			t.Errorf("input: %s\nwant: one line containing %q\ngot:  %q", s.describe, want, got)
+		case !s.wantNew && len(got) != 0:
+			t.Errorf("input: %s\nwant: no line\ngot:  %q", s.describe, got)
+		}
 	}
 }

@@ -468,6 +468,8 @@ func (device *Device) RoutineReadFromTUN() {
 
 					var mappedFlowID flow.ID
 					var mappedProto uint8
+					var mappedSnap flow.Snapshot
+					var mappedCreated, scionTarget bool
 					//Flow Manager with Scion call - mapped
 					if device.flowManager != nil {
 						if md, err := flow.ParsePacketMetadata(pkt); err == nil {
@@ -484,6 +486,7 @@ func (device *Device) RoutineReadFromTUN() {
 							snap, created := device.flowManager.ObserveTx(md, len(pkt), "scion")
 							mappedFlowID = snap.ID
 							mappedProto = md.Protocol
+							mappedSnap, mappedCreated, scionTarget = snap, created, mapErr == nil
 							if created {
 								device.log.Verbosef(
 									"Flow created: id=%d egress=%s class=mapped protocol=%s endpoint_a=%s endpoint_b=%s tx_packets=%d tx_bytes=%d",
@@ -535,8 +538,17 @@ func (device *Device) RoutineReadFromTUN() {
 					// source port itself (inner L4 source port for TCP/UDP
 					// data flows, DefaultSCIONEndhostPort for SCMP/ICMPv6).
 					hostPort := int(header_parsing.DefaultSCIONEndhostPort)
+					// A new flow may have to wait for the app's answer; its
+					// packets are then held and sent in order once it comes.
+					if mappedFlowID != 0 && !device.admitMappedPacket(mappedSnap, mappedCreated,
+						scionTarget, pkt, packetID, hostPort) {
+						device.scionLog.Debugf(scionlog.ComponentEgressLifecycle,
+							"[SCION-EGRESS] packetId=%d flow=%d event=held-for-app",
+							packetID, mappedFlowID)
+						continue
+					}
 					start := time.Now()
-					newpkt, err := scionTr.ReadOutboundPacketWithOverride(pkt, dstIP, srcIP, hostPort, true, overrideFP)
+					newpkt, err := device.translateMappedEgress(scionTr, pkt, dstIP, srcIP, hostPort, mappedFlowID, overrideFP)
 					translateDur := time.Since(start)
 					if err != nil {
 						if errors.Is(err, pathpool.ErrPathPending) {

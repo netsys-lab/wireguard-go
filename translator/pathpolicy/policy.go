@@ -8,6 +8,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -22,12 +25,20 @@ type PolicyFile struct {
 
 // Matcher selects a policy based on packet/flow attributes.
 // Matchers are tried in document order; the first full match wins.
+// AppMatch is the ID of the matcher's app condition: the app, which knows
+// the owner of a flow, names the IDs whose condition the flow fulfils (see
+// PacketInfo.AppMatches).
 type Matcher struct {
 	Destination  string `json:"destination,omitempty"`   // [ISD-ASN,IP]:Port
 	Source       string `json:"source,omitempty"`        // [ISD-ASN,IP]:Port
-	Protocol     string `json:"protocol,omitempty"`      // "tcp" or "udp"
+	Protocol     string `json:"protocol,omitempty"`      // "tcp", "udp" or "scmp"
 	TrafficClass *uint8 `json:"traffic_class,omitempty"` // 6-bit DSCP value
+	AppMatch     string `json:"app_match,omitempty"`     // ID of the app condition
 	PolicyName   string `json:"policy"`
+
+	// hasAppMatch is true if the document has the field app_match, also
+	// when it is empty (which validateSyntax rejects).
+	hasAppMatch bool
 }
 
 // Policy defines filtering and sorting rules for SCION paths.
@@ -38,6 +49,10 @@ type Policy struct {
 	Sequence     string        `json:"sequence,omitempty"`
 	Requirements *Requirements `json:"requirements,omitempty"`
 	Ordering     []string      `json:"ordering,omitempty"`
+	// Selector chooses the path of a flow among the allowed paths (see
+	// ChoosePath): empty for the first path, SelectorHighestBandwidth or
+	// SelectorRandom.
+	Selector string `json:"selector,omitempty"`
 }
 
 // Requirements specifies minimum/maximum thresholds for path metadata.
@@ -47,7 +62,8 @@ type Requirements struct {
 	MinMetaBW  uint64 `json:"min_meta_bw,omitempty"`  // minimum path bandwidth in kbit/s (static metadata)
 }
 
-// ResolvedPolicy is a fully resolved policy with all inherited rules applied.
+// ResolvedPolicy is a fully resolved policy with all inherited rules applied,
+// including the selector (a policy's own selector wins over the inherited one).
 type ResolvedPolicy struct {
 	Name         string
 	ACL          []string
@@ -55,6 +71,7 @@ type ResolvedPolicy struct {
 	Requirements *Requirements
 	Ordering     []string
 	Failover     string
+	Selector     string
 }
 
 // LoadPolicyFile reads and parses a scitra-policy.json file from disk.
@@ -68,11 +85,15 @@ func LoadPolicyFile(path string) (*PolicyFile, error) {
 }
 
 // ParsePolicyFile parses a scitra-policy.json document from raw bytes.
-// It validates structure and ordering constraints.
+// It validates structure and ordering constraints. Matchers and failover
+// policies may name "default" without defining it (see isPolicyTarget).
 func ParsePolicyFile(data []byte) (*PolicyFile, error) {
 	var pf PolicyFile
 	if err := json.Unmarshal(data, &pf); err != nil {
 		return nil, fmt.Errorf("parse policy JSON: %w", err)
+	}
+	if err := checkMatcherFields(data, pf.Matchers); err != nil {
+		return nil, err
 	}
 
 	// Extract document order for policies from the raw JSON.
@@ -82,6 +103,9 @@ func ParsePolicyFile(data []byte) (*PolicyFile, error) {
 		return nil, fmt.Errorf("extract policy order: %w", err)
 	}
 	pf.policyOrder = order
+	if err := checkPolicyFields(data, order); err != nil {
+		return nil, err
+	}
 
 	if pf.Matchers == nil {
 		pf.Matchers = []Matcher{}
@@ -95,7 +119,7 @@ func ParsePolicyFile(data []byte) (*PolicyFile, error) {
 		if m.PolicyName == "" {
 			return nil, fmt.Errorf("matcher[%d]: missing 'policy' attribute", i)
 		}
-		if _, ok := pf.Policies[m.PolicyName]; !ok {
+		if !pf.isPolicyTarget(m.PolicyName) {
 			return nil, fmt.Errorf("matcher[%d]: references undefined policy %q", i, m.PolicyName)
 		}
 	}
@@ -113,9 +137,87 @@ func ParsePolicyFile(data []byte) (*PolicyFile, error) {
 	return &pf, nil
 }
 
+// matcherFields are the fields a matcher may have.
+var matcherFields = map[string]bool{
+	"destination": true, "source": true, "protocol": true, "traffic_class": true,
+	"app_match": true, "policy": true,
+}
+
+// checkMatcherFields returns an error naming the index and the fields of the
+// first matcher in data that has a field the format does not know, such as
+// "app_name". Such a field would otherwise be dropped, and a matcher left
+// without a condition matches every packet. It marks each of matchers (the
+// matchers decoded from data, in the same order) whose object has the field
+// app_match. data must be valid JSON.
+func checkMatcherFields(data []byte, matchers []Matcher) error {
+	var raw struct {
+		Matchers []map[string]json.RawMessage `json:"matchers"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("parse policy JSON: %w", err)
+	}
+	for i, m := range raw.Matchers {
+		if _, ok := m["app_match"]; ok && i < len(matchers) {
+			matchers[i].hasAppMatch = true
+		}
+		var unknown []string
+		for k := range m {
+			if !matcherFields[k] {
+				unknown = append(unknown, strconv.Quote(k))
+			}
+		}
+		switch len(unknown) {
+		case 0:
+		case 1:
+			return fmt.Errorf("matcher[%d]: unknown field %s", i, unknown[0])
+		default:
+			sort.Strings(unknown)
+			return fmt.Errorf("matcher[%d]: unknown fields %s", i, strings.Join(unknown, ", "))
+		}
+	}
+	return nil
+}
+
+// policyFields are the fields a policy may have.
+var policyFields = map[string]bool{
+	"extends": true, "failover": true, "acl": true, "sequence": true, "requirements": true,
+	"ordering": true, "selector": true,
+}
+
+// checkPolicyFields returns an error naming the policy and the fields of the
+// first policy in order (the policy names in document order) that has a field
+// the format does not know, such as a misspelt "selektor", which would
+// otherwise be dropped. Fields inside "requirements" are not checked. data
+// must be valid JSON.
+func checkPolicyFields(data []byte, order []string) error {
+	var raw struct {
+		Policies map[string]map[string]json.RawMessage `json:"policies"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("parse policy JSON: %w", err)
+	}
+	for _, name := range order {
+		var unknown []string
+		for k := range raw.Policies[name] {
+			if !policyFields[k] {
+				unknown = append(unknown, strconv.Quote(k))
+			}
+		}
+		switch len(unknown) {
+		case 0:
+		case 1:
+			return fmt.Errorf("policy %q: unknown field %s", name, unknown[0])
+		default:
+			sort.Strings(unknown)
+			return fmt.Errorf("policy %q: unknown fields %s", name, strings.Join(unknown, ", "))
+		}
+	}
+	return nil
+}
+
 // validateReferences ensures extends only references policies that precede the
 // referencing policy in document order, that failover references an existing
-// policy, and that no failover chain forms a cycle.
+// policy or the implicit default, and that no failover chain forms a cycle.
 func (pf *PolicyFile) validateReferences() error {
 	seen := map[string]bool{}
 
@@ -132,7 +234,7 @@ func (pf *PolicyFile) validateReferences() error {
 		}
 
 		if p.Failover != "" {
-			if _, ok := pf.Policies[p.Failover]; !ok {
+			if !pf.isPolicyTarget(p.Failover) {
 				return fmt.Errorf("policy %q failover references undefined policy %q", name, p.Failover)
 			}
 		}
@@ -141,6 +243,14 @@ func (pf *PolicyFile) validateReferences() error {
 	}
 
 	return pf.validateFailoverCycles()
+}
+
+// isPolicyTarget reports whether name may be the target of a matcher or a
+// failover: a defined policy, or "default", which the engine always has (an
+// empty policy that allows every path, unless the file defines it).
+func (pf *PolicyFile) isPolicyTarget(name string) bool {
+	_, ok := pf.Policies[name]
+	return ok || name == "default"
 }
 
 // validateFailoverCycles follows the failover chain of every policy in
@@ -166,11 +276,16 @@ func (pf *PolicyFile) validateFailoverCycles() error {
 	return nil
 }
 
-// validateSyntax checks the syntax of every matcher (destination, source and
-// protocol) and of every policy (ACL rules and sequence). Empty values are
-// accepted. Protocol must be "tcp", "udp" or "scmp" (case-insensitive). The
-// first problem is returned, with the matcher index or policy name.
+// validateSyntax checks the syntax of every matcher (destination, source,
+// protocol and app_match) and of every policy (ACL with validateACL, ordering
+// keys from orderingKeys, sequence, and selector: empty, highest_bandwidth or
+// random; lowest_rtt is not supported yet). Empty values are accepted, except
+// an empty app_match. Protocol must be "tcp", "udp" or "scmp" (case-insensitive).
+// An app_match must be 1 to 64 letters, digits, '.', '_' or '-' and must not
+// be used by two matchers. The first problem is returned, with the matcher
+// index or policy name.
 func (pf *PolicyFile) validateSyntax() error {
+	appMatchUser := map[string]int{}
 	for i, m := range pf.Matchers {
 		if _, err := parseSCIONAddr(m.Destination); err != nil {
 			return fmt.Errorf("matcher[%d]: invalid destination %q: %w", i, m.Destination, err)
@@ -184,6 +299,18 @@ func (pf *PolicyFile) validateSyntax() error {
 			return fmt.Errorf("matcher[%d]: invalid protocol %q: want tcp, udp or scmp",
 				i, m.Protocol)
 		}
+		if !m.hasAppMatch && m.AppMatch == "" {
+			continue
+		}
+		if !validAppMatch(m.AppMatch) {
+			return fmt.Errorf("matcher[%d]: invalid app_match %q: "+
+				"want 1 to 64 letters, digits, '.', '_' or '-'", i, m.AppMatch)
+		}
+		if first, ok := appMatchUser[m.AppMatch]; ok {
+			return fmt.Errorf("matcher[%d]: app_match %q is also used by matcher[%d]",
+				i, m.AppMatch, first)
+		}
+		appMatchUser[m.AppMatch] = i
 	}
 
 	for _, name := range pf.policyOrder {
@@ -191,12 +318,13 @@ func (pf *PolicyFile) validateSyntax() error {
 		if !ok || p == nil {
 			continue
 		}
-		for j, rule := range p.ACL {
-			if strings.TrimSpace(rule) == "" {
-				continue
-			}
-			if _, err := parseACLRule(rule); err != nil {
-				return fmt.Errorf("policy %q: invalid acl rule[%d] %q: %w", name, j, rule, err)
+		if err := validateACL(p.ACL); err != nil {
+			return fmt.Errorf("policy %q: %w", name, err)
+		}
+		for j, key := range p.Ordering {
+			if !slices.Contains(orderingKeys, key) {
+				return fmt.Errorf("policy %q: unknown ordering[%d] %q: want one of %s",
+					name, j, key, strings.Join(orderingKeys, ", "))
 			}
 		}
 		if p.Sequence != "" {
@@ -204,9 +332,35 @@ func (pf *PolicyFile) validateSyntax() error {
 				return fmt.Errorf("policy %q: invalid sequence %q: %w", name, p.Sequence, err)
 			}
 		}
+		switch p.Selector {
+		case SelectorFirst, SelectorHighestBandwidth, SelectorRandom:
+		case selectorLowestRTT:
+			return fmt.Errorf("policy %q: selector %q is not supported yet", name, p.Selector)
+		default:
+			return fmt.Errorf("policy %q: unknown selector %q: want %s or %s",
+				name, p.Selector, SelectorHighestBandwidth, SelectorRandom)
+		}
 	}
 
 	return nil
+}
+
+// validAppMatch reports whether id is 1 to 64 ASCII letters, digits, '.',
+// '_' or '-'.
+func validAppMatch(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // ResolvePolicies resolves all policy inheritance chains and returns a map
@@ -260,6 +414,7 @@ func (pf *PolicyFile) resolveOne(name string, resolved map[string]*ResolvedPolic
 			rp.Requirements = &req
 		}
 		rp.Ordering = copyStrings(base.Ordering)
+		rp.Selector = base.Selector
 	}
 
 	// Override with own rules (non-empty values override inherited ones).
@@ -286,6 +441,9 @@ func (pf *PolicyFile) resolveOne(name string, resolved map[string]*ResolvedPolic
 	}
 	if len(p.Ordering) > 0 {
 		rp.Ordering = p.Ordering
+	}
+	if p.Selector != "" {
+		rp.Selector = p.Selector
 	}
 
 	resolved[name] = rp

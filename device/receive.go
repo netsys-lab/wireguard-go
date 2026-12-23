@@ -532,15 +532,21 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 					// SCION transport: try SCMP first (informational and errors), then TCP/UDP
 					if scmpInfo, err := header_parsing.ExtractSCMPInfo(elem.packet); err == nil {
 						if scmpInfo.IsError {
-							// Block paths named by interface-down messages before the
-							// flow lookup; the packet itself is handled unchanged below.
-							device.handleSCMPPathFault(elem.packet)
+							// Mark paths named by interface-down messages before the
+							// flow lookup; such reports are dropped below for non-native flows.
+							pathFault := device.handleSCMPPathFault(elem.packet)
 							// SCMP error: correlate via quoted packet
 							if scmpInfo.QuotedTuple != nil {
 								qt := scmpInfo.QuotedTuple
 								snap, res := device.lookupSCIONFlow(qt.Protocol, qt.SrcIA, qt.DstIA, qt.SrcHost, qt.DstHost, qt.SrcPort, qt.DstPort)
 								switch res {
 								case SCIONLookupHit:
+									if dropSCMPPathFault(pathFault, snap.TrafficClass) {
+										device.scionLog.Debugf(scionlog.ComponentFlow,
+											"[SCION-IN] flow=%d drop reason=path-fault-report protocol=SCMP",
+											snap.ID)
+										continue
+									}
 									if snap.TrafficClass == flow.ClassNativeSCION {
 										device.scionLog.Debugf(scionlog.ComponentFlow, "[SCION-IN] flow=%d class=native protocol=SCMP action=pass-unchanged", snap.ID)
 										// pass original decrypted packet unchanged to TUN

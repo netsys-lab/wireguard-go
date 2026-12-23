@@ -86,6 +86,10 @@ type Device struct {
 	// failover holds the active failover configuration; nil means defaults (all on).
 	failover atomic.Pointer[FailoverConfig]
 
+	// scionState holds the SCION start and policy state for SCIONInfo and a
+	// policy reload that arrived before the start.
+	scionState scionStatusBox
+
 	// scionRetriever owns the standalone SCION connector behind pathPool.
 	// It is closed in Close() so a tunnel restart does not leak it.
 	scionRetriever *daemon.SciondRetriever
@@ -125,8 +129,20 @@ type Device struct {
 	flowOverrideMu  sync.RWMutex
 	flowOverrides   map[flow.ID]string
 
+	// scionPathChoices holds per flow how the data path last chose its path
+	// (guarded by scionFlowMu).
+	scionPathChoices map[flow.ID]header_parsing.PathChoice
+	// scionFlowPaths holds per flow the path of its last full path choice,
+	// which later packets take without a new choice while it is valid
+	// (guarded by scionFlowMu).
+	scionFlowPaths map[flow.ID]header_parsing.FlowPath
+
 	// flowEvents reports new flows to the Android side (see flow_events.go).
 	flowEvents flowEventState
+
+	// flowPolicy holds new flows until the app names their app_match IDs
+	// (see scion_flow_policy.go).
+	flowPolicy flowPolicyState
 
 	// packetIDCounter is a monotonic counter for SCION packet correlation.
 	// It is assigned only to SCION-mapped egress packets accepted from TUN
@@ -402,7 +418,37 @@ func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger, scionConfig
 // them on the device. It does nothing if SCION is disabled. It fails before
 // creating anything if the device is closed or SCION is already initialized,
 // and closes the retriever and the path pool if it aborts after creating them.
+// It records the start as one attempt in the SCION status (ready or failed);
+// a start that fails because the device is closed or SCION already runs
+// leaves the status as it was.
 func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
+	if !scionConfig.Enabled {
+		return device.initSCIONAttempt(scionConfig)
+	}
+	prev := device.scionStatusSnapshot()
+	device.startAttempt(1)
+	err := device.initSCIONAttempt(scionConfig)
+	var skipped startSkippedError
+	switch {
+	case err == nil:
+		device.startReady()
+	case errors.As(err, &skipped):
+		device.restoreStartStatus(prev)
+	default:
+		device.startFailed(err)
+	}
+	return err
+}
+
+// startSkippedError is returned by initSCIONAttempt when it does not start
+// because the device is closed or SCION already runs.
+type startSkippedError string
+
+func (e startSkippedError) Error() string { return string(e) }
+
+// initSCIONAttempt does the work of InitSCION without recording it in the
+// SCION status; the retry loop records its attempts itself.
+func (device *Device) initSCIONAttempt(scionConfig ScionDeviceConfig) error {
 	if !scionConfig.Enabled {
 		device.scionLog.Infof(scionlog.ComponentInit, "SCION disabled")
 		return nil
@@ -419,11 +465,11 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 	device.ipcMutex.RUnlock()
 	if closed {
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: device is closed")
-		return fmt.Errorf("SCION init failed: device is closed")
+		return startSkippedError("SCION init failed: device is closed")
 	}
 	if initialized {
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: translator already initialized")
-		return fmt.Errorf("SCION init failed: translator already initialized")
+		return startSkippedError("SCION init failed: translator already initialized")
 	}
 
 	// Apply Android-provided log configuration if present.
@@ -503,37 +549,17 @@ func (device *Device) InitSCION(scionConfig ScionDeviceConfig) error {
 		_ = retriever.Close()
 		pathPool.Close()
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: device is closed")
-		return fmt.Errorf("SCION init failed: device is closed")
+		return startSkippedError("SCION init failed: device is closed")
 	}
 
 	if device.scionTranslator() != nil {
 		_ = retriever.Close()
 		pathPool.Close()
 		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init failed: translator already initialized")
-		return fmt.Errorf("SCION init failed: translator already initialized")
+		return startSkippedError("SCION init failed: translator already initialized")
 	}
 
-	// Load path policy engine (optional).
-	// Try explicit SCION_POLICY_FILE first, then <configDir>/policy.json.
-	device.scionLog.Infof(scionlog.ComponentInit, "SCION path policy file: %v", scionConfig.PolicyFile)
-	policyPaths := []string{}
-	if scionConfig.PolicyFile != "" {
-		policyPaths = append(policyPaths, scionConfig.PolicyFile)
-	}
-	// policyPaths = append(policyPaths, filepath.Join(scionConfig.ConfigDir, "policy.json"))
-	device.scionLog.Infof(scionlog.ComponentInit, "SCION path policy load paths: %v", policyPaths)
-
-	pathpolicy.SetDebugLogger(func(f string, a ...any) {
-		device.scionLog.Debugf(scionlog.ComponentPathEngine, f, a...)
-	})
-	policyEngine, err := pathpolicy.LoadEngineFromPaths(policyPaths...)
-	if err != nil {
-		device.scionLog.Warnf(scionlog.ComponentInit,
-			"SCION path policy load failed, continuing with first-valid path selection: %v", err)
-		// Non-fatal: translator will use first-valid path selection.
-	} else if policyEngine != nil {
-		translator.SetPolicyEngine(policyEngine)
-	}
+	device.applyInitPolicy(scionConfig, translator)
 
 	translator.SetPathOverrideResolver(device.resolvePathOverride)
 
@@ -843,11 +869,19 @@ func (device *Device) FlowSnapshots() []flow.Snapshot {
 	return device.flowManager.Snapshot()
 }
 
-// SCIONPathsForFlow returns all cached SCION paths and metadata for a flow.
-// The current path matches the runtime's existing selection strategy (paths[0]).
-// Blocked paths are listed last with BlockedUntil and BlockReason; a manual override
-// on a blocked path shows as stale while an unblocked path exists.
-// Policy-based selection will be wired through currentPathIndex when Path Policy merges.
+// SCIONPathsForFlow returns the cached SCION paths and the policy state of a
+// flow as the data path decided them for the flow's latest packet: the paths
+// of the policy that applies (all paths without a policy), the policy name,
+// mode, source and selector, the path of the flow and the path in use
+// (EffectiveFingerprint, empty if the policy blocks the flow, then with the
+// block reason). A flow that waits for
+// the app's answer is pending and blocked with the reason waiting_for_app,
+// without paths. With a policy loaded but no packet decided yet, the state
+// is pending. Paths marked broken are listed last with BrokenSince and
+// BlockReason; a manual override is listed even if the policy forbids it.
+// Without a decision, the path in use is the override or the first listed
+// path, and an override on a broken path shows as stale while an unmarked
+// path exists.
 func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 	pathPool := device.scionPathPool()
 	if device.flowManager == nil || pathPool == nil {
@@ -867,6 +901,23 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		return FlowPathsResult{FlowID: uint64(flowID), Error: "scion_state_unavailable"}
 	}
 
+	if device.flowWaiting(flowID) {
+		// No packet of the flow has been sent: it waits for the app's answer.
+		res := FlowPathsResult{
+			FlowID:            uint64(flowID),
+			State:             FlowPathsPending,
+			Paths:             []FlowPathDTO{},
+			PolicyMode:        PolicyBlocked,
+			PolicyBlockReason: BlockReasonWaitingForApp,
+			OverrideState:     OverrideInactive,
+		}
+		if ofp := device.flowOverride(flowID); ofp != "" {
+			// Set, but no path is in use.
+			res.OverrideState, res.OverrideFingerprint = OverrideStale, ofp
+		}
+		return res
+	}
+
 	paths := pathPool.GetCached(state.SrcIA, state.DstIA)
 	if paths == nil {
 		switch pathPool.GetStatus(state.SrcIA, state.DstIA) {
@@ -880,20 +931,21 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		}
 	}
 
-	// Apply policy engine to filter and sort paths.
-	selectedPaths := paths
-	var policyEngine *pathpolicy.Engine
-	if tr := device.scionTranslator(); tr != nil {
-		policyEngine = tr.PolicyEngine()
+	// The policy decision is the one the data path made for the latest packet
+	// of the flow; the display does not decide again. It lists the paths of
+	// the policy that applies (the failover policy after a failover).
+	choice, decided := device.pathChoice(flowID)
+	if !decided {
+		if tr := device.scionTranslator(); tr != nil && tr.PolicyEngine() != nil {
+			// A policy is loaded, but no packet of the flow has been through
+			// the path lookup yet.
+			return FlowPathsResult{FlowID: uint64(flowID), State: FlowPathsPending}
+		}
 	}
-
-	var decision pathpolicy.Decision
+	policyEngine := choice.Engine
+	selectedPaths := paths
 	if policyEngine != nil {
-		info := buildPacketInfo(snap, state)
-		selectedPaths, decision = policyEngine.SelectPathsWithDecision(info, paths)
-		device.scionLog.Debugf(scionlog.ComponentPath,
-			"Policy applied for flow %d: paths=%d->%d reason=%s policy=%s",
-			flowID, len(paths), len(selectedPaths), decision.SelectionReason, decision.PolicyName)
+		selectedPaths = policyEngine.PathsForPolicy(choice.Decision.ActivePolicyName, paths)
 	}
 
 	device.flowOverrideMu.RLock()
@@ -920,50 +972,66 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		}
 	}
 
-	// Blocked paths are listed after the unblocked ones, so that the first entry is
-	// the path the data path uses (PathPool.Get leaves blocked paths out).
+	// Broken paths are listed after the unmarked ones, so that the first entry is
+	// the path the data path uses (PathPool.Get leaves broken paths out).
 	selectedPaths, blockInfo := orderBlockedLast(pathPool, selectedPaths)
 
-	currentIdx := device.currentPathIndex(flowID, selectedPaths)
-	if hasOverride && len(selectedPaths) > 0 && blockInfo[ofp].blocked && !blockInfo[selectedPaths[0].Fingerprint].blocked {
-		// The data path does not use a blocked override path; the override shows as stale.
-		currentIdx = 0
-	}
 	dtos := make([]FlowPathDTO, 0, len(selectedPaths))
 	for _, p := range selectedPaths {
 		dto := pathToDTO(p)
 		if b := blockInfo[p.Fingerprint]; b.blocked {
-			dto.BlockedUntil = b.until.Format(time.RFC3339)
+			dto.BrokenSince = b.since.UTC().Format(time.RFC3339)
 			dto.BlockReason = string(b.src)
 		}
 		dtos = append(dtos, dto)
 	}
 
 	var policyMode PolicyMode = PolicyNone
-	var policyName string
+	var policyName, activePolicyName, policySource, blockReason, selector string
 	var policyFallback bool
 	if policyEngine != nil {
-		policyName = decision.PolicyName
-		switch decision.SelectionReason {
+		policyName = choice.Decision.PolicyName
+		if choice.Decision.FromApp {
+			policySource = PolicySourceApp
+		}
+		switch choice.Decision.SelectionReason {
 		case pathpolicy.ReasonPrimary:
-			if decision.PolicyName == "default" || decision.PolicyName == "" {
+			selector = pathpolicy.SelectorName(choice.Decision.Selector)
+			if choice.Decision.PolicyName == "default" || choice.Decision.PolicyName == "" {
 				policyMode = PolicyDefault
 			} else {
 				policyMode = PolicyConfigured
 			}
 			policyFallback = false
 		case pathpolicy.ReasonFailover:
+			selector = pathpolicy.SelectorName(choice.Decision.Selector)
 			policyMode = PolicyFailover
 			policyFallback = true
+			activePolicyName = choice.Decision.ActivePolicyName
 		case pathpolicy.ReasonBlockedFallback:
+			// Blocked is its own state, not a fallback to other paths.
 			policyMode = PolicyBlocked
-			policyFallback = true
+			activePolicyName = choice.Decision.ActivePolicyName
+			blockReason = BlockReasonNoPath
 		}
 	}
 
+	// The path in use is the one the data path chose for the latest packet;
+	// none if the policy blocks the flow. Without a decision, or if that path
+	// has gone from the pool since, it is the path the data path takes next.
 	var effectiveFingerprint string
-	if len(dtos) > 0 {
-		idx := currentIdx
+	switch {
+	case decided && choice.Fingerprint == "":
+		// Blocked by the policy: no path is in use.
+	case decided && listsPath(dtos, choice.Fingerprint):
+		effectiveFingerprint = choice.Fingerprint
+	case len(dtos) > 0:
+		idx := device.currentPathIndex(flowID, selectedPaths)
+		if hasOverride && blockInfo[ofp].blocked &&
+			!blockInfo[selectedPaths[0].Fingerprint].blocked {
+			// The data path does not use a broken override path; the override shows as stale.
+			idx = 0
+		}
 		if idx < 0 || idx >= len(dtos) {
 			idx = 0
 		}
@@ -987,22 +1055,27 @@ func (device *Device) SCIONPathsForFlow(flowID flow.ID) FlowPathsResult {
 		PolicyName:            policyName,
 		PolicyMode:            policyMode,
 		PolicyFallbackApplied: policyFallback,
+		ActivePolicyName:      activePolicyName,
+		PolicySource:          policySource,
+		PolicyBlockReason:     blockReason,
+		Selector:              selector,
+		SelectorFingerprint:   choice.SelectorFingerprint,
 		OverrideState:         overrideState,
 		OverrideFingerprint:   overrideFingerprint,
 		EffectiveFingerprint:  effectiveFingerprint,
 	}
 }
 
-// pathBlock is the block state of one path as reported by PathPool.BlockedUntil.
+// pathBlock is the broken state of one path as reported by PathPool.BrokenSince.
 type pathBlock struct {
 	blocked bool
-	until   time.Time
+	since   time.Time
 	src     pathcache.BlockSource
 }
 
-// orderBlockedLast returns a copy of paths with blocked paths moved behind the unblocked
-// ones (each group keeps its order), and the block state per fingerprint. paths is not
-// modified. The map holds entries only for blocked paths.
+// orderBlockedLast returns a copy of paths with paths marked broken moved behind the
+// unmarked ones (each group keeps its order), and the broken state per fingerprint.
+// paths is not modified. The map holds entries only for paths marked broken.
 func orderBlockedLast(pool *pathcache.PathPool, paths []pathcache.CachedPath) (
 	[]pathcache.CachedPath, map[string]pathBlock,
 ) {
@@ -1011,8 +1084,8 @@ func orderBlockedLast(pool *pathcache.PathPool, paths []pathcache.CachedPath) (
 	var blocked []pathcache.CachedPath
 
 	for _, p := range paths {
-		if until, src, ok := pool.BlockedUntil(p.Fingerprint); ok {
-			info[p.Fingerprint] = pathBlock{blocked: true, until: until, src: src}
+		if since, src, ok := pool.BrokenSince(p.Src, p.Dst, p.Fingerprint); ok {
+			info[p.Fingerprint] = pathBlock{blocked: true, since: since, src: src}
 			blocked = append(blocked, p)
 			continue
 		}
@@ -1022,35 +1095,14 @@ func orderBlockedLast(pool *pathcache.PathPool, paths []pathcache.CachedPath) (
 	return append(ordered, blocked...), info
 }
 
-// buildPacketInfo constructs a pathpolicy.PacketInfo from a flow snapshot
-// and its associated SCION egress state for policy evaluation.
-func buildPacketInfo(snap flow.Snapshot, state SCIONEgressState) pathpolicy.PacketInfo {
-	info := pathpolicy.PacketInfo{
-		SrcIA:   state.SrcIA,
-		DstIA:   state.DstIA,
-		SrcPort: snap.EndpointA.Port,
-		DstPort: snap.EndpointB.Port,
+// listsPath reports whether paths contains the path with fingerprint fp.
+func listsPath(paths []FlowPathDTO, fp string) bool {
+	for _, p := range paths {
+		if p.Fingerprint == fp {
+			return true
+		}
 	}
-	if snap.EndpointA.Addr.IsValid() {
-		info.SrcIP = net.IP(snap.EndpointA.Addr.AsSlice())
-	}
-	if snap.EndpointB.Addr.IsValid() {
-		info.DstIP = net.IP(snap.EndpointB.Addr.AsSlice())
-	}
-	info.Protocol = protocolName(snap.Protocol)
-	return info
-}
-
-// protocolName converts an IP protocol number to the string expected by PathPolicy.
-func protocolName(p uint8) string {
-	switch p {
-	case flow.ProtocolTCP:
-		return "tcp"
-	case flow.ProtocolUDP:
-		return "udp"
-	default:
-		return "unknown"
-	}
+	return false
 }
 
 // Errors returned by SetFlowPathOverride. Their texts are the codes the
@@ -1075,7 +1127,7 @@ var (
 // unknown flow (ErrOverrideFlowNotFound), non-SCION egress
 // (ErrOverrideNotSCION), non-mapped traffic class (ErrOverrideNotMapped),
 // missing IA state (ErrOverrideNoSCIONState), unknown fingerprint
-// (ErrOverrideUnknownFingerprint).
+// (ErrOverrideUnknownFingerprint). A path marked broken is unmarked and used at once.
 func (device *Device) SetFlowPathOverride(flowID flow.ID, fingerprint string) error {
 	if fingerprint == "" {
 		return fmt.Errorf("empty fingerprint")
@@ -1114,6 +1166,7 @@ func (device *Device) SetFlowPathOverride(flowID flow.ID, fingerprint string) er
 		device.flowOverrides = make(map[flow.ID]string)
 	}
 	device.flowOverrides[flowID] = fingerprint
+	pool.ClearBroken(state.SrcIA, state.DstIA, fingerprint)
 	if device.scionLog != nil {
 		device.scionLog.Debugf(scionlog.ComponentPath,
 			"[OVERRIDE] set flowID=%d fingerprint=%s", flowID, fingerprint)
@@ -1147,18 +1200,26 @@ func (device *Device) ReloadPathPolicy(policyFilePath string) error {
 }
 
 // ReloadPathPolicyFromJSON parses and validates raw scitra-policy.json bytes
-// and atomically updates the Translator's policy engine at runtime.
-// Passing an empty slice clears the policy engine (falls back to first-valid).
+// and atomically updates the Translator's policy engine at runtime. Passing
+// an empty slice clears the policy engine (falls back to first-valid). Before
+// the SCION start it keeps the policy for the start and returns
+// ErrPolicyPending; the last reload before the start wins. An invalid policy
+// returns an error and changes neither the policy in effect nor a pending
+// one; the error shows as policy load error.
 func (device *Device) ReloadPathPolicyFromJSON(policyJSON []byte) error {
 	var newEngine *pathpolicy.Engine
 	if len(policyJSON) > 0 {
 		pf, err := pathpolicy.ParsePolicyFile(policyJSON)
 		if err != nil {
-			return fmt.Errorf("parse path policy JSON: %w", err)
+			err = fmt.Errorf("parse path policy JSON: %w", err)
+			device.setPolicyLoadError(err, false)
+			return err
 		}
 		eng, err := pathpolicy.NewEngine(pf)
 		if err != nil {
-			return fmt.Errorf("create path policy engine: %w", err)
+			err = fmt.Errorf("create path policy engine: %w", err)
+			device.setPolicyLoadError(err, false)
+			return err
 		}
 		newEngine = eng
 	}
@@ -1171,10 +1232,14 @@ func (device *Device) ReloadPathPolicyFromJSON(policyJSON []byte) error {
 	}
 	tr := device.scionTranslator()
 	if tr == nil {
-		return fmt.Errorf("SCION translator not initialized")
+		device.setPendingPolicy(newEngine)
+		device.scionLog.Infof(scionlog.ComponentInit,
+			"[PATHPOLICY] policy kept until SCION has started (enabled=%v)", newEngine != nil)
+		return ErrPolicyPending
 	}
 
 	tr.SetPolicyEngine(newEngine)
+	device.setPolicyApplied(newEngine != nil)
 	device.scionLog.Infof(scionlog.ComponentInit, "[PATHPOLICY] dynamically reloaded policy engine (enabled=%v)", newEngine != nil)
 	return nil
 }
@@ -1381,14 +1446,7 @@ func formatUDPAddr(a *net.UDPAddr) string {
 // metadata cannot be parsed, when no known flow matches or when the flow has no override. The
 // IA arguments are unused.
 func (device *Device) resolvePathOverride(pkt []byte, srcIA, dstIA addr.IA) string {
-	if device.flowManager == nil {
-		return ""
-	}
-	md, err := flow.ParsePacketMetadata(pkt)
-	if err != nil {
-		return ""
-	}
-	snap, ok := device.flowManager.GetByMetadata(md)
+	flowID, ok := device.flowIDForPacket(pkt)
 	if !ok {
 		return ""
 	}
@@ -1397,5 +1455,23 @@ func (device *Device) resolvePathOverride(pkt []byte, srcIA, dstIA addr.IA) stri
 	if device.flowOverrides == nil {
 		return ""
 	}
-	return device.flowOverrides[snap.ID]
+	return device.flowOverrides[flowID]
+}
+
+// flowIDForPacket returns the ID of the known flow the IP packet pkt belongs
+// to. ok is false without a flow manager, if the packet metadata cannot be
+// parsed, or if no known flow matches.
+func (device *Device) flowIDForPacket(pkt []byte) (id flow.ID, ok bool) {
+	if device.flowManager == nil {
+		return 0, false
+	}
+	md, err := flow.ParsePacketMetadata(pkt)
+	if err != nil {
+		return 0, false
+	}
+	snap, ok := device.flowManager.GetByMetadata(md)
+	if !ok {
+		return 0, false
+	}
+	return snap.ID, true
 }

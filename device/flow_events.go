@@ -50,8 +50,19 @@ func (device *Device) NewFlowEventsEnabled() bool {
 }
 
 // publishNewFlowEvent is the flow manager's creation callback. It runs on the
-// packet path, after the manager lock was released, and never blocks.
+// packet path, after the manager lock was released, and never blocks. If a
+// FlowPolicyResolver is set, it asks the app about every new TCP or UDP flow
+// that is not SCION-mapped, in a goroutine of its own and without holding the
+// flow's packets (for SCION-mapped flows the send path asks, see
+// admitMappedPacket). If new-flow events are enabled, it queues the event.
 func (device *Device) publishNewFlowEvent(s flow.Snapshot) {
+	if s.TrafficClass != flow.ClassMappedSCION {
+		if fn := device.flowResolver(); fn != nil {
+			if q, ok := flow.NewFlowEventFromSnapshot(s); ok {
+				go device.askAside(fn, q)
+			}
+		}
+	}
 	if !device.flowEvents.enabled.Load() || device.flowEvents.queue == nil {
 		return
 	}

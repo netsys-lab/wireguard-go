@@ -35,11 +35,55 @@ func InfiniteSCIONInitRetryOptions() SCIONInitRetryOptions {
 	}
 }
 
+// InitSCIONWithBootstrapRetry downloads the bootstrap files from bootstrapURL
+// (if it is not empty) into scionConfig.ConfigDir and starts SCION with them,
+// with up to options.MaxAttempts attempts (0 or less: no limit) and
+// options.RetryDelay between them. Each download is bounded by
+// options.BootstrapTimeout. A bootstrap error that another attempt cannot fix
+// (bootstrap.Error.Retryable is false) ends the attempts at once. Failures are
+// returned as *bootstrap.Error: the download error, or CodeSCIONInitFailed if
+// SCION did not start; after the last attempt the last of them is returned.
+// Cancellation of ctx and closing the device end it with a plain error.
 func (device *Device) InitSCIONWithBootstrapRetry(
 	ctx context.Context,
 	scionConfig ScionDeviceConfig,
 	bootstrapURL string,
 	options SCIONInitRetryOptions,
+) error {
+	return device.initSCIONWithBootstrapRetry(ctx, scionConfig, bootstrapURL, options,
+		bootstrap.FetchWithOptions, device.initSCIONAttempt)
+}
+
+// fetchFunc downloads the bootstrap files of baseURL into configDir.
+type fetchFunc func(ctx context.Context, baseURL, configDir string, opts bootstrap.Options) error
+
+// initSCIONWithBootstrapRetry implements InitSCIONWithBootstrapRetry with the
+// download done by fetch and the start done by initSCION, so that tests can
+// replace both.
+func (device *Device) initSCIONWithBootstrapRetry(
+	ctx context.Context,
+	scionConfig ScionDeviceConfig,
+	bootstrapURL string,
+	options SCIONInitRetryOptions,
+	fetch fetchFunc,
+	initSCION func(ScionDeviceConfig) error,
+) error {
+	err := device.runStartAttempts(ctx, scionConfig, bootstrapURL, options, fetch, initSCION)
+	if err != nil {
+		device.startFailed(err)
+	}
+	return err
+}
+
+// runStartAttempts runs the attempts of initSCIONWithBootstrapRetry and
+// returns its result.
+func (device *Device) runStartAttempts(
+	ctx context.Context,
+	scionConfig ScionDeviceConfig,
+	bootstrapURL string,
+	options SCIONInitRetryOptions,
+	fetch fetchFunc,
+	initSCION func(ScionDeviceConfig) error,
 ) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -62,8 +106,21 @@ func (device *Device) InitSCIONWithBootstrapRetry(
 		scionConfig.ConfigDir = filepath.Join(os.TempDir(), "wg-scion")
 	}
 
-	var lastErr error
+	// The cleaned address for errors of the SCION start; empty if the address
+	// is unusable, which the download reports itself.
+	address, _ := bootstrap.NormalizeAddress(bootstrapURL)
+	initFailed := func(attempt int, err error) error {
+		device.scionLog.Errorf(scionlog.ComponentInit, "SCION init attempt %d failed: %v",
+			attempt, err)
+		return &bootstrap.Error{
+			Code:    bootstrap.CodeSCIONInitFailed,
+			Address: address,
+			Detail:  err.Error(),
+			Err:     err,
+		}
+	}
 
+	var lastErr error
 	for attempt := 1; ; attempt++ {
 		if options.MaxAttempts > 0 && attempt > options.MaxAttempts {
 			break
@@ -78,42 +135,51 @@ func (device *Device) InitSCIONWithBootstrapRetry(
 		}
 
 		device.scionLog.Infof(scionlog.ComponentInit, "SCION bootstrap/init attempt %d started", attempt)
+		device.startAttempt(attempt)
 
 		if bootstrapURL != "" {
 			bootstrapCtx, cancel := context.WithTimeout(ctx, options.BootstrapTimeout)
-			err := bootstrap.FetchWithOptions(bootstrapCtx, bootstrapURL,
-				scionConfig.ConfigDir, scionConfig.Bootstrap)
+			err := fetch(bootstrapCtx, bootstrapURL, scionConfig.ConfigDir, scionConfig.Bootstrap)
 			cancel()
 
-			if err != nil && isBootstrapTrustError(err) {
-				// Retrying cannot help: the user has to allow http or confirm the certificate.
-				err = fmt.Errorf("SCION bootstrap rejected the server: %w", err)
-				device.scionLog.Errorf(scionlog.ComponentInit, "%v", err)
-				return err
-			}
-
 			if err != nil {
-				lastErr = fmt.Errorf("SCION bootstrap attempt %d failed: %w", attempt, err)
-				device.scionLog.Infof(scionlog.ComponentInit, "%v", lastErr)
+				code := bootstrapCode(err)
+				device.scionLog.Debugf(scionlog.ComponentInit, "SCION bootstrap attempt %d: %v",
+					attempt, err)
+				if isFinalBootstrapError(err) {
+					// Another attempt cannot help: the address, the server or the
+					// user's permission has to change.
+					device.scionLog.Errorf(scionlog.ComponentInit,
+						"SCION bootstrap failed: code=%s, not retried", code)
+					return err
+				}
+				lastErr = err
+				device.startAttemptFailed(err)
+				device.scionLog.Infof(scionlog.ComponentInit,
+					"SCION bootstrap attempt %d failed: code=%s", attempt, code)
 			} else {
 				device.scionLog.Infof(scionlog.ComponentInit, "SCION bootstrap attempt %d succeeded", attempt)
 
-				if err := device.InitSCION(scionConfig); err != nil {
-					lastErr = fmt.Errorf("SCION init attempt %d failed: %w", attempt, err)
-					device.scionLog.Errorf(scionlog.ComponentInit, "%v", lastErr)
+				if err := initSCION(scionConfig); err != nil {
+					lastErr = initFailed(attempt, err)
+					device.startAttemptFailed(lastErr)
 				} else {
 					device.scionLog.Infof(scionlog.ComponentInit, "SCION initialized after %d attempt(s)", attempt)
+					device.startReady()
 					return nil
 				}
 			}
 		} else {
-			device.scionLog.Infof(scionlog.ComponentInit, "No SCION bootstrap URL provided, trying InitSCION from config dir: %s", scionConfig.ConfigDir)
+			device.scionLog.Infof(scionlog.ComponentInit,
+				"No SCION bootstrap URL provided, trying InitSCION from config dir: %s",
+				scionConfig.ConfigDir)
 
-			if err := device.InitSCION(scionConfig); err != nil {
-				lastErr = fmt.Errorf("SCION init attempt %d failed: %w", attempt, err)
-				device.scionLog.Errorf(scionlog.ComponentInit, "%v", lastErr)
+			if err := initSCION(scionConfig); err != nil {
+				lastErr = initFailed(attempt, err)
+				device.startAttemptFailed(lastErr)
 			} else {
 				device.scionLog.Infof(scionlog.ComponentInit, "SCION initialized after %d attempt(s)", attempt)
+				device.startReady()
 				return nil
 			}
 		}
@@ -135,12 +201,24 @@ func (device *Device) InitSCIONWithBootstrapRetry(
 		return fmt.Errorf("SCION init failed after %d attempts", options.MaxAttempts)
 	}
 
-	return fmt.Errorf("SCION init failed after %d attempts: %w", options.MaxAttempts, lastErr)
+	device.scionLog.Errorf(scionlog.ComponentInit,
+		"SCION bootstrap/init failed after %d attempts: code=%s",
+		options.MaxAttempts, bootstrapCode(lastErr))
+	return lastErr
 }
 
-// isBootstrapTrustError reports whether err says the bootstrap server is not
-// trusted (http not allowed or certificate not accepted).
-func isBootstrapTrustError(err error) bool {
-	var untrusted *bootstrap.UntrustedCertificateError
-	return errors.Is(err, bootstrap.ErrHTTPNotAllowed) || errors.As(err, &untrusted)
+// isFinalBootstrapError reports whether err is a bootstrap error that another
+// attempt cannot fix (see bootstrap.Error.Retryable).
+func isFinalBootstrapError(err error) bool {
+	var be *bootstrap.Error
+	return errors.As(err, &be) && !be.Retryable()
+}
+
+// bootstrapCode returns the code of the *bootstrap.Error in err, or "unknown".
+func bootstrapCode(err error) bootstrap.Code {
+	var be *bootstrap.Error
+	if errors.As(err, &be) {
+		return be.Code
+	}
+	return "unknown"
 }

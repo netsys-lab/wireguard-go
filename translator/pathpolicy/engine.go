@@ -68,21 +68,35 @@ func (e *Engine) Matchers() []Matcher {
 	return e.file.Matchers
 }
 
+// SelectionReason says why a decision ended with its paths.
 type SelectionReason string
 
 const (
-	ReasonPrimary         SelectionReason = "PRIMARY"
-	ReasonFailover        SelectionReason = "FAILOVER"
+	// ReasonPrimary: the policy chosen by the matchers left at least one path.
+	ReasonPrimary SelectionReason = "PRIMARY"
+	// ReasonFailover: the chosen policy left no path, its failover policy did.
+	ReasonFailover SelectionReason = "FAILOVER"
+	// ReasonBlockedFallback: no path is allowed; the flow is blocked.
 	ReasonBlockedFallback SelectionReason = "BLOCKED"
 )
 
 // Decision records the outcome of policy evaluation for a flow/packet.
 type Decision struct {
-	PolicyName       string
+	// PolicyName is the policy the matchers chose ("default" if none matched).
+	PolicyName string
+	// ActivePolicyName is the policy whose paths apply: PolicyName, or its
+	// failover policy once that was tried (also when the flow is blocked).
 	ActivePolicyName string
 	SelectionReason  SelectionReason
-	FailoverChain    []string
-	MatcherIndex     int
+	// MatcherIndex is the index of the matching matcher, -1 if none matched.
+	MatcherIndex int
+	// FromApp is true if the matching matcher has an app condition
+	// (app_match), so the policy was chosen with the app's answer.
+	FromApp bool
+	// Selector is the selector of the active policy, which chooses the path
+	// of the flow among the allowed paths (see ChoosePath); empty for the
+	// first path and for a blocked flow.
+	Selector string
 }
 
 // SelectPaths applies the full policy pipeline to a set of cached paths.
@@ -92,8 +106,12 @@ func (e *Engine) SelectPaths(info PacketInfo, paths []pathpool.CachedPath) []pat
 	return selected
 }
 
-// SelectPathsWithDecision applies the policy pipeline and returns both the resulting
-// paths and detailed decision metadata (matched policy, failover chain, reason).
+// SelectPathsWithDecision chooses the policy for info with the matchers and
+// applies it to paths (see applyPolicyWithFailover). It returns the allowed
+// paths in the policy's order, none if the flow is blocked, and the decision;
+// Decision.FromApp tells whether the matching matcher has an app condition,
+// Decision.Selector is the selector of the active policy.
+// A nil engine or an empty path list returns paths unchanged.
 func (e *Engine) SelectPathsWithDecision(info PacketInfo, paths []pathpool.CachedPath) ([]pathpool.CachedPath, Decision) {
 	if e == nil || len(paths) == 0 {
 		return paths, Decision{SelectionReason: ReasonPrimary, MatcherIndex: -1}
@@ -104,80 +122,80 @@ func (e *Engine) SelectPathsWithDecision(info PacketInfo, paths []pathpool.Cache
 	logf("[PATHPOLICY] packet matched policy=%q (matcherIdx=%d, src=%s dst=%s proto=%s dscp=%d)",
 		policyName, matcherIdx, info.SrcIA, info.DstIA, info.Protocol, info.DSCP)
 
-	return e.applyPolicyChainWithDecision(policyName, matcherIdx, paths)
+	selected, d := e.applyPolicyWithFailover(policyName, matcherIdx, paths)
+	d.FromApp = matcherIdx >= 0 && e.file.Matchers[matcherIdx].AppMatch != ""
+	if rp := e.resolved[d.ActivePolicyName]; rp != nil && len(selected) > 0 {
+		d.Selector = rp.Selector
+	}
+	return selected, d
 }
 
-func (e *Engine) applyPolicyChain(policyName string, paths []pathpool.CachedPath) []pathpool.CachedPath {
-	selected, _ := e.applyPolicyChainWithDecision(policyName, -1, paths)
+// PathsForPolicy returns the paths the named policy allows, in its order,
+// without matchers and without failover. It returns nil for a nil engine, an
+// unknown policy, or if the policy allows none of the paths.
+func (e *Engine) PathsForPolicy(name string, paths []pathpool.CachedPath) []pathpool.CachedPath {
+	if e == nil {
+		return nil
+	}
+	selected, _ := e.applyPolicy(name, paths)
 	return selected
 }
 
-func (e *Engine) applyPolicyChainWithDecision(policyName string, matcherIdx int, paths []pathpool.CachedPath) ([]pathpool.CachedPath, Decision) {
-	visited := map[string]bool{}
-	currentPolicy := policyName
-	var failoverChain []string
-	isFailover := false
-
-	for {
-		if visited[currentPolicy] {
-			logf("[PATHPOLICY] failover loop detected at policy=%q, returning all paths", currentPolicy)
-			return paths, Decision{
-				PolicyName:       policyName,
-				ActivePolicyName: currentPolicy,
-				SelectionReason:  ReasonPrimary,
-				FailoverChain:    failoverChain,
-				MatcherIndex:     matcherIdx,
-			}
-		}
-		visited[currentPolicy] = true
-
-		rp, ok := e.resolved[currentPolicy]
-		if !ok {
-			logf("[PATHPOLICY] policy %q not found, returning all paths", currentPolicy)
-			return paths, Decision{
-				PolicyName:       policyName,
-				ActivePolicyName: currentPolicy,
-				SelectionReason:  ReasonPrimary,
-				FailoverChain:    failoverChain,
-				MatcherIndex:     matcherIdx,
-			}
-		}
-
-		filtered := FilterPaths(rp, paths)
-
-		logf("[PATHPOLICY] policy=%q filtered: %d -> %d paths",
-			currentPolicy, len(paths), len(filtered))
-
-		if len(filtered) > 0 {
-			sorted := SortPaths(rp.Ordering, filtered)
-			reason := ReasonPrimary
-			if isFailover {
-				reason = ReasonFailover
-			}
-			return sorted, Decision{
-				PolicyName:       policyName,
-				ActivePolicyName: currentPolicy,
-				SelectionReason:  reason,
-				FailoverChain:    failoverChain,
-				MatcherIndex:     matcherIdx,
-			}
-		}
-
-		if rp.Failover == "" {
-			logf("[PATHPOLICY] policy=%q yielded 0 paths, no failover (fail-closed / blocked)", currentPolicy)
-			return nil, Decision{
-				PolicyName:       policyName,
-				ActivePolicyName: currentPolicy,
-				SelectionReason:  ReasonBlockedFallback,
-				FailoverChain:    failoverChain,
-				MatcherIndex:     matcherIdx,
-			}
-		}
-
-		logf("[PATHPOLICY] policy=%q yielded 0 paths, failover to %q",
-			currentPolicy, rp.Failover)
-		failoverChain = append(failoverChain, rp.Failover)
-		currentPolicy = rp.Failover
-		isFailover = true
+// applyPolicyWithFailover applies the named policy to paths. If it leaves no
+// path, the policy's failover policy is applied once; the failover policy's
+// own failover policy is not followed. The flow is blocked (no paths, reason
+// BLOCKED) if neither leaves a path, if no failover policy is set, or if a
+// policy name is unknown.
+func (e *Engine) applyPolicyWithFailover(policyName string, matcherIdx int,
+	paths []pathpool.CachedPath,
+) ([]pathpool.CachedPath, Decision) {
+	d := Decision{
+		PolicyName:       policyName,
+		ActivePolicyName: policyName,
+		SelectionReason:  ReasonPrimary,
+		MatcherIndex:     matcherIdx,
 	}
+
+	selected, known := e.applyPolicy(policyName, paths)
+	if len(selected) > 0 {
+		return selected, d
+	}
+	failover := ""
+	if known {
+		failover = e.resolved[policyName].Failover
+	}
+	if failover == "" {
+		logf("[PATHPOLICY] policy=%q yielded 0 paths, no failover (blocked)", policyName)
+		d.SelectionReason = ReasonBlockedFallback
+		return nil, d
+	}
+
+	logf("[PATHPOLICY] policy=%q yielded 0 paths, failover to %q", policyName, failover)
+	d.ActivePolicyName = failover
+	if selected, _ = e.applyPolicy(failover, paths); len(selected) > 0 {
+		d.SelectionReason = ReasonFailover
+		return selected, d
+	}
+	logf("[PATHPOLICY] failover policy=%q yielded 0 paths too (blocked, its own failover is not used)",
+		failover)
+	d.SelectionReason = ReasonBlockedFallback
+	return nil, d
+}
+
+// applyPolicy filters paths with the named policy and sorts the rest by its
+// ordering. known is false, and no path is returned, if the policy is unknown.
+func (e *Engine) applyPolicy(name string, paths []pathpool.CachedPath) (
+	selected []pathpool.CachedPath, known bool,
+) {
+	rp, ok := e.resolved[name]
+	if !ok {
+		logf("[PATHPOLICY] policy %q not found, no path allowed", name)
+		return nil, false
+	}
+	filtered := FilterPaths(rp, paths)
+	logf("[PATHPOLICY] policy=%q filtered: %d -> %d paths", name, len(paths), len(filtered))
+	if len(filtered) == 0 {
+		return nil, true
+	}
+	return SortPaths(rp.Ordering, filtered), true
 }

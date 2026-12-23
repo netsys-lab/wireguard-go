@@ -191,7 +191,7 @@ func loadDispatchedPortsFromTopology(configDir string) (header_parsing.DispatchP
 }
 
 // bootstrapOptionsFromEnv reads the bootstrap trust rules for the command-line
-// client: SCION_BOOTSTRAP_ALLOW_HTTP=1 allows an http:// bootstrap address, and
+// client: SCION_BOOTSTRAP_ALLOW_HTTP=1 allows http when https fails, and
 // SCION_BOOTSTRAP_CERT_SHA256 is a comma-separated list of confirmed hex
 // SHA-256 certificate fingerprints. Unset variables keep the strict default.
 func bootstrapOptionsFromEnv() bootstrap.Options {
